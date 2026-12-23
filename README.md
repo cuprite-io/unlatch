@@ -16,7 +16,7 @@
 
 ## ✨ Key Features
 
-- **Wait-Free Reads**: Optimistic versioned read paths execute zero memory writes, keeping read operations wait-free and scaling linearly with core counts.
+- **Optimistic Reads**: Optimistic versioned read paths execute zero memory writes and take no locks. If a concurrent writer updates the bin mid-read, the read retries until it observes a stable version, so an individual read is not guaranteed to finish within a bounded number of steps under continuous contention.
 - **Lock-Free Writes**: Employs a CAS-based 2-Phase Commit (2PC) write and insert protocol.
 - **Cache-Line Optimized Buckets**: Bins and overflow buckets are aligned and padded to 64 bytes to minimize CPU L1 cache-line fetch overhead.
 - **Cooperative Resizing**: Table migration is chunked into 64-bin strides, enabling concurrent writer threads to help migrate bins cooperatively during resizes. Resizing states are localized to prevent cross-phase race conditions.
@@ -92,7 +92,7 @@ m := unlatch.New[string, int](
 
 ## ⚖️ Design Trade-offs & Limitations
 
-While `unlatch` is optimized for high concurrency, low latency, and wait-free reads, its architecture makes specific deliberate engineering trade-offs:
+While `unlatch` is optimized for high concurrency and low latency, its architecture makes specific deliberate engineering trade-offs:
 
 1. **Heap Allocation on Writes (Boxed Atomic Entries)**:
    - **Trade-off**: To guarantee atomic updates, prevent torn reads on multi-word types (like `string`, `slice`, or interface types), and ensure full compliance with Go's race detector without heavyweight locks, keys and values are boxed in heap-allocated `entry` structs.
@@ -112,7 +112,7 @@ While `unlatch` is optimized for high concurrency, low latency, and wait-free re
 
 5. **Cooperative Resize Overhead on Writers**:
    - **Trade-off**: Resizing is fully non-blocking and decentralized, chunked into 64-bin strides.
-   - **Impact**: While readers remain completely unaffected and wait-free during migrations, concurrent writers temporarily assist in migrating bins, causing a brief latency spike for write operations during active expansion.
+   - **Impact**: Readers do not participate in migration and are redirected to the new table for migrated bins, although a lookup that encounters a bin mid-transfer may spin or retry until the bin settles. Concurrent writers temporarily assist in migrating bins, causing a brief latency spike for write operations during active expansion.
 
 ## 📄 License
 
