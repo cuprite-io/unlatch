@@ -12,6 +12,10 @@
   <code>unlatch</code> is a highly concurrent, lock-free hashmap for Go, designed to improve throughput as core counts increase by avoiding a single global lock, although actual scaling depends on contention, hardware, and workload and is not linear. It offers concurrent safety while keeping read overhead low under thread contention.
 </p>
 
+> **⚠️ Experimental — not production-ready**
+>
+> `unlatch` is under active development. Its API and semantics may change without notice. A known concurrency bug (duplicate entries under same-key contention) is under active fix. Do not use this library in production yet.
+
 ---
 
 ## ✨ Key Features
