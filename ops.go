@@ -727,6 +727,18 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 		sig1 := uint8(tophashes >> 8)
 		sig2 := uint8(tophashes >> 16)
 
+		// A signature-matching slot that is mid-insert (TryInsert) or
+		// mid-update (Updating) is invisible to the search below,
+		// which only recognizes Valid slots. Proceeding could report
+		// an existing key as not found (its version is unchanged
+		// until the writer publishes). Retry until it settles.
+		if ((st0 == stateTryInsert || st0 == stateUpdating) && sig0 == sig) ||
+			((st1 == stateTryInsert || st1 == stateUpdating) && sig1 == sig) ||
+			((st2 == stateTryInsert || st2 == stateUpdating) && sig2 == sig) {
+			backoff(attempts)
+			continue
+		}
+
 		// 1. Search primary bin slots (Unrolled)
 		if st0 == stateValid && sig0 == sig {
 			ptr := (*entry[K, V])(atomic.LoadPointer(&tbl.bins[bIdx].entries[0]))
