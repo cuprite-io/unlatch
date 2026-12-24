@@ -16,6 +16,14 @@
 >
 > `unlatch` is under active development. Its API and semantics may change without notice. A known concurrency bug (duplicate entries under same-key contention) is under active fix. Do not use this library in production yet.
 
+**Known limitations:**
+
+- `Size()` is approximate while operations are in flight; it is exact only when the map is quiescent.
+- `Clear()` must not be called concurrently with any other operation; concurrent writes may be silently lost.
+- `Range()` is weakly consistent and may miss keys that have already been migrated while a resize is in progress.
+- Every `Put`, including updates to existing keys — allocates a new heap entry.
+- Memory footprint is higher than a native Go map: bins and link buckets are padded to 64 bytes, plus one heap entry per key.
+
 ---
 
 ## ✨ Key Features
@@ -29,22 +37,9 @@
 
 ## 📊 Performance
 
-Benchmarks run against standard concurrent Go map implementations (`sync.Map`, 64-way `ShardedMap` with `RWMutex`, and a standard `RWMutex` map) with 10,000 keys under parallel multi-core execution:
+No performance figures are published yet. A previous comparison table has been removed because its values could not be traced to a recorded run, and the hardware, Go version, `GOMAXPROCS`, and commit they were measured on were not recorded.
 
-| Workload | Implementation | Latency (ns/op) | Latency (ms) | Memory (B/op) | Allocs/op |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Read-Heavy (100% Get)** | **unlatch** | **~21.27** | **0.000021 ms** | **0 B/op** | **0 allocs/op** |
-| | `sync.Map` | ~51.92 | 0.000052 ms | 0 B/op | 0 allocs/op |
-| | `ShardedMap (64 shards)` | ~57.56 | 0.000058 ms | 0 B/op | 0 allocs/op |
-| | `MutexMap (RWMutex)` | ~126.10 | 0.000126 ms | 0 B/op | 0 allocs/op |
-| **Mixed (50% Get / 50% Put)** | **unlatch** | **~60.57** | **0.000061 ms** | **12 B/op** | **0 allocs/op** |
-| | `sync.Map` | ~112.10 | 0.000112 ms | 15 B/op | 0 allocs/op |
-| | `ShardedMap (64 shards)` | ~109.50 | 0.000110 ms | 0 B/op | 0 allocs/op |
-| | `MutexMap (RWMutex)` | ~106.80 | 0.000107 ms | 0 B/op | 0 allocs/op |
-| **Write-Only (100% Put)** | **unlatch** | **~82.56** | **0.000083 ms** | **24 B/op** | **1 allocs/op** |
-| | `sync.Map` | ~424.50 | 0.000425 ms | 32 B/op | 2 allocs/op |
-| | `ShardedMap (64 shards)` | ~101.70 | 0.000102 ms | 0 B/op | 0 allocs/op |
-| | `MutexMap (RWMutex)` | ~217.50 | 0.000218 ms | 0 B/op | 0 allocs/op |
+Benchmarks will be re-run and published — with hardware, Go version, `GOMAXPROCS`, commit, and reproduction command stated alongside the numbers, once the methodology is fixed.
 
 ## 📦 Installation
 
@@ -121,4 +116,3 @@ While `unlatch` is optimized for high concurrency and low latency, its architect
 ## 📄 License
 
 Apache License 2.0. See the `LICENSE` file for details.
-

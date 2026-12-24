@@ -9,6 +9,10 @@ First off, thank you for considering contributing to Unlatch! It's people like y
 - **Zero-Allocation Lookups**: Read paths must remain allocation-free. Keep string conversions and intermediate struct instantiations off the retrieval paths.
 - **Race Detector Cleanliness**: Concurrency features must be 100% compliant with Go's race detector (`go test -race`).
 
+## Feature Freeze
+
+New features are frozen until the current correctness work is complete: duplicate-key correctness, resize/`Clear`/`Range` semantics, and link-pool lifecycle. Bug fixes, tests, and documentation changes remain welcome. Please do not open pull requests adding new API surface or features during the freeze.
+
 ## Development Workflow
 
 1. **Fork the Repo**: Create a feature branch.
