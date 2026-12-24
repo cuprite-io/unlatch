@@ -250,3 +250,50 @@ func TestConcurrentResizing(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentSameKeyNoDuplicates(t *testing.T) {
+	m := unlatch.New[string, int]()
+
+	keys := make([]string, 10)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("hot-%d", i)
+	}
+
+	const workers = 8
+	const opsPerWorker = 50000
+
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < opsPerWorker; i++ {
+				m.Put(keys[i%len(keys)], i)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if size := m.Size(); size != len(keys) {
+		t.Errorf("Size() = %d, want %d distinct keys", size, len(keys))
+	}
+
+	seen := make(map[string]int)
+	total := 0
+	m.Range(func(key string, _ int) bool {
+		seen[key]++
+		total++
+		return true
+	})
+	if total != len(keys) {
+		t.Errorf("Range visited %d entries, want %d distinct keys", total, len(keys))
+	}
+	for _, k := range keys {
+		if seen[k] != 1 {
+			t.Errorf("Range visited key %q %d times, want exactly 1", k, seen[k])
+		}
+		if _, ok := m.Get(k); !ok {
+			t.Errorf("Get(%q) missing after concurrent puts", k)
+		}
+	}
+}

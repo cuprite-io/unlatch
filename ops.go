@@ -300,6 +300,19 @@ func (m *Map[K, V]) Put(key K, value V) {
 		sig1 := uint8(tophashes >> 8)
 		sig2 := uint8(tophashes >> 16)
 
+		// A slot that could hold this key may currently be mid-insert
+		// (TryInsert) or mid-update (Updating). Such a slot is invisible
+		// to both the update search (needs Valid) and the insert search
+		// (needs Empty), so proceeding could insert a duplicate entry
+		// for the same key into another slot. Retry instead: once the
+		// in-flight writer publishes, the update path will find the key.
+		if ((st0 == stateTryInsert || st0 == stateUpdating) && sig0 == sig) ||
+			((st1 == stateTryInsert || st1 == stateUpdating) && sig1 == sig) ||
+			((st2 == stateTryInsert || st2 == stateUpdating) && sig2 == sig) {
+			backoff(attempts)
+			continue
+		}
+
 		// 1. Update Path (Key already exists)
 		// A. Check primary slots (Unrolled)
 		found := false
