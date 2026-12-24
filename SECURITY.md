@@ -24,4 +24,4 @@ We follow coordinated disclosure and will work with you to patch the issue priva
 Unlatch is designed to safely handle concurrent access and prevent common denial-of-service vulnerabilities:
 - **Preallocated Overflow Pool limits**: Chained overflow link buckets are allocated from a preallocated pool. This bounds initial heap growth, preventing unbounded memory allocation under key hash collision attacks.
 - **Load Factor Control**: Enforces customizable maximum load factor thresholds to trigger table resizing before collision rates degrade map lookup performance.
-- **Wait-Free Lookup Protection**: Read paths do not write to shared memory, which prevents denial-of-service (DoS) attacks targeting cache-line invalidation thrashing.
+- **Zero-Write Lookup Path**: Read paths execute zero writes to shared memory, avoiding reader-induced cache-line invalidation traffic. Lookups are optimistic rather than wait-free, so continuous writes to the same bin can still trigger retries and contention.

@@ -4,7 +4,7 @@ First off, thank you for considering contributing to Unlatch! It's people like y
 
 ## Technical Philosophy
 
-- **Lock-Free Concurrency**: Maximize read scalability by keeping lookups wait-free and avoiding locks on the hot path.
+- **Optimistic Read Concurrency**: Maximize read scalability with zero-write, optimistic versioned lookups (retrying on concurrent bin changes rather than claiming wait-freedom) and avoiding locks on the read path.
 - **Cache-Line Alignment**: Bins and overflow buckets must align with 64-byte hardware cache lines to prevent false sharing and unnecessary bus traffic.
 - **Zero-Allocation Lookups**: Read paths must remain allocation-free. Keep string conversions and intermediate struct instantiations off the retrieval paths.
 - **Race Detector Cleanliness**: Concurrency features must be 100% compliant with Go's race detector (`go test -race`).

@@ -7,7 +7,9 @@ import (
 )
 
 // Get returns the value associated with key, and a boolean indicating whether the key was found.
-// Reads are completely wait-free and execute zero writes to shared memory.
+// Reads are optimistic and execute zero writes to shared memory, retrying if a
+// concurrent writer locks the bin, has a signature-matching slot in flight, or
+// changes the bin version mid-read (not wait-free).
 func (m *Map[K, V]) Get(key K) (V, bool) {
 	hash := m.hasher(key)
 	sig := uint8(hash >> 56) // high 8 bits for tophash signature
@@ -163,7 +165,8 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 	}
 }
 
-// get is a wait-free internal Table lookup helper.
+// get is an internal optimistic Table lookup helper that executes zero writes
+// and retries under concurrent bin contention (not wait-free).
 func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
 	var attempts int
 	for {
