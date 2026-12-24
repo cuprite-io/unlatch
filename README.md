@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>unlatch</code> is a highly concurrent, lock-free hashmap for Go, designed to scale across multiple CPU cores without global locks. It offers concurrent safety while keeping read overhead low under thread contention.
+  <code>unlatch</code> is a highly concurrent, lock-free hashmap for Go, designed to improve throughput as core counts increase by avoiding a single global lock, although actual scaling depends on contention, hardware, and workload and is not linear. It offers concurrent safety while keeping read overhead low under thread contention.
 </p>
 
 ---
