@@ -181,6 +181,29 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 			continue
 		}
 
+		// Migrating a key must be idempotent: if the destination bin
+		// already holds this key, skip the insert instead of creating
+		// a duplicate. A signature-matching slot that is mid-insert
+		// (TryInsert) or mid-update (Updating) is not yet visible to
+		// this check, so retry until it publishes and re-check.
+		retry := false
+		for i := range 3 {
+			st := getSlotState(hdr, i)
+			if (st == stateTryInsert || st == stateUpdating) && getTopHash(hdr, i) == sig {
+				retry = true
+			}
+			if st == stateValid && getTopHash(hdr, i) == sig {
+				ptr := (*entry[K, V])(atomic.LoadPointer(&t.bins[bIdx].entries[i]))
+				if ptr != nil && ptr.key == key {
+					return
+				}
+			}
+		}
+		if retry {
+			backoff(attempts)
+			continue
+		}
+
 		// Check primary slots
 		inserted := false
 		for i := 0; i < 3; i++ {
@@ -217,6 +240,36 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 		// Try links
 		if atomic.CompareAndSwapUint64(&t.bins[bIdx].header, hdr, setLock(hdr, true)) {
 			linkIdx := atomic.LoadUint32(&t.bins[bIdx].linkIdx)
+
+			// Idempotency check for overflow entries, performed
+			// under the bin lock before inserting anywhere.
+			exists := false
+			for idx := linkIdx; idx != 0 && !exists; {
+				link := &t.links[idx]
+				states := atomic.LoadUint32(&link.states)
+				for i := 0; i < 3; i++ {
+					if getLinkSlotState(states, i) == stateValid {
+						ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[i]))
+						if ptr != nil && ptr.key == key {
+							exists = true
+							break
+						}
+					}
+				}
+				idx = atomic.LoadUint32(&link.nextIdx)
+			}
+			if exists {
+				for {
+					h := atomic.LoadUint64(&t.bins[bIdx].header)
+					releasedH := setLock(h, false)
+					releasedH = incVersion(releasedH)
+					if atomic.CompareAndSwapUint64(&t.bins[bIdx].header, h, releasedH) {
+						break
+					}
+				}
+				return
+			}
+
 			lastIdx := uint32(0)
 			currIdx := linkIdx
 			for currIdx != 0 {
