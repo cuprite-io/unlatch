@@ -12,7 +12,9 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 	hash := m.hasher(key)
 	sig := uint8(hash >> 56) // high 8 bits for tophash signature
 
+	var attempts int
 	for {
+		attempts++
 		tbl := m.activeTable()
 		bIdx := hash & tbl.capacityMask
 
@@ -49,6 +51,18 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 		sig0 := uint8(tophashes)
 		sig1 := uint8(tophashes >> 8)
 		sig2 := uint8(tophashes >> 16)
+
+		// A signature-matching slot that is mid-insert (TryInsert) or
+		// mid-update (Updating) is invisible to the Valid-only search
+		// below, and its version is unchanged until the writer
+		// publishes, so proceeding could report an existing key as
+		// not found. Retry until it settles.
+		if ((st0 == stateTryInsert || st0 == stateUpdating) && sig0 == sig) ||
+			((st1 == stateTryInsert || st1 == stateUpdating) && sig1 == sig) ||
+			((st2 == stateTryInsert || st2 == stateUpdating) && sig2 == sig) {
+			backoff(attempts)
+			continue
+		}
 
 		// Unrolled Slot 0
 		if st0 == stateValid && sig0 == sig {
@@ -151,7 +165,9 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 
 // get is a wait-free internal Table lookup helper.
 func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
+	var attempts int
 	for {
+		attempts++
 		bIdx := hash & t.capacityMask
 		hdr := atomic.LoadUint64(&t.bins[bIdx].header)
 		if isLocked(hdr) {
@@ -174,6 +190,18 @@ func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
 		sig0 := uint8(tophashes)
 		sig1 := uint8(tophashes >> 8)
 		sig2 := uint8(tophashes >> 16)
+
+		// A signature-matching slot that is mid-insert (TryInsert) or
+		// mid-update (Updating) is invisible to the Valid-only search
+		// below, and its version is unchanged until the writer
+		// publishes, so proceeding could report an existing key as
+		// not found. Retry until it settles.
+		if ((st0 == stateTryInsert || st0 == stateUpdating) && sig0 == sig) ||
+			((st1 == stateTryInsert || st1 == stateUpdating) && sig1 == sig) ||
+			((st2 == stateTryInsert || st2 == stateUpdating) && sig2 == sig) {
+			backoff(attempts)
+			continue
+		}
 
 		// Unrolled Slot 0
 		if st0 == stateValid && sig0 == sig {
