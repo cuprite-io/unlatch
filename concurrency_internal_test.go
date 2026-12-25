@@ -797,3 +797,77 @@ func TestRangeEarlyExit(t *testing.T) {
 		t.Errorf("valid entries = %d, want 10", got)
 	}
 }
+
+// TestRangeCallbackReentrancy verifies that calling Get, Put, Delete, Size,
+// and nested Range from inside a Range callback does not deadlock or leave
+// inconsistent map state.
+func TestRangeCallbackReentrancy(t *testing.T) {
+	m := New[int, int]()
+	for k := 0; k < 8; k++ {
+		m.Put(k, k)
+	}
+
+	nestedCount := 0
+	didMutate := false
+	m.Range(func(k, v int) bool {
+		if _, ok := m.Get(k); !ok {
+			t.Errorf("Get(%d) missing during reentrant callback", k)
+		}
+		_ = m.Size()
+		if !didMutate {
+			didMutate = true
+			m.Put(100, 100)
+			m.Delete(k)
+			m.Range(func(_, _ int) bool {
+				nestedCount++
+				return true
+			})
+		}
+		return true
+	})
+
+	if !didMutate {
+		t.Fatal("Range did not invoke callback")
+	}
+	if nestedCount == 0 {
+		t.Error("nested Range did not visit any entries")
+	}
+	if v, ok := m.Get(100); !ok || v != 100 {
+		t.Errorf("Get(100) = (%d, %v), want (100, true)", v, ok)
+	}
+	if got := assertMapQuiescent(t, m); got != 8 {
+		t.Errorf("valid entries = %d, want 8 (8 initial - 1 deleted + 1 inserted)", got)
+	}
+}
+
+// TestRangeCallbackPanicDoesNotWedgeMap verifies that a panic in the Range
+// callback propagates intact and leaves the map fully usable.
+func TestRangeCallbackPanicDoesNotWedgeMap(t *testing.T) {
+	m := New[string, int]()
+	m.Put("a", 1)
+	m.Put("b", 2)
+
+	const sentinel = "callback boom"
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		m.Range(func(_ string, _ int) bool {
+			panic(sentinel)
+		})
+	}()
+
+	if recovered != sentinel {
+		t.Fatalf("recovered panic = %v, want %q", recovered, sentinel)
+	}
+
+	m.Put("c", 3)
+	if v, ok := m.Get("c"); !ok || v != 3 {
+		t.Errorf("Get(c) = (%d, %v), want (3, true)", v, ok)
+	}
+	if v, ok := m.Delete("a"); !ok || v != 1 {
+		t.Errorf("Delete(a) = (%d, %v), want (1, true)", v, ok)
+	}
+	if got := assertMapQuiescent(t, m); got != 2 {
+		t.Errorf("valid entries = %d, want 2", got)
+	}
+}

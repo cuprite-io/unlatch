@@ -984,6 +984,11 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 //     seen updated, or visited more than once (for example, if deleted and
 //     reinserted into a later slot or overflow link of the same bin).
 //   - Published entries are immutable, so yielded key/value pairs are never torn.
+//   - Range holds no locks, slot claims, or resize flags while invoking f:
+//     f may reentrantly call Get, Put, Delete, Size, Clear, or Range on the
+//     same map (subject to the weak-consistency caveats above, including
+//     observing a bin migrating mid-iteration), and panics in f propagate
+//     directly without wedging the map.
 func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 	tbl := m.activeTable()
 	for i := range tbl.bins {
