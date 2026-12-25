@@ -63,6 +63,9 @@ func (m *Map[K, V]) helpResize(oldTbl *Table[K, V], bIdx int) {
 }
 
 // migrateTable copies all bins from oldTbl to newTbl in strides of 64 bins.
+// Progress is cooperative, not formally lock-free: once all strides are
+// claimed, helpers spin-yield on resizeCount until every bin finishes. If a
+// migrator stalls indefinitely or panics, waiting helpers hang.
 func (m *Map[K, V]) migrateTable(oldTbl, newTbl *Table[K, V]) {
 	oldCap := int64(len(oldTbl.bins))
 
@@ -89,6 +92,8 @@ func (m *Map[K, V]) migrateTable(oldTbl, newTbl *Table[K, V]) {
 }
 
 // migrateBin migrates a single bin i from oldTbl to newTbl.
+// If another goroutine holds binInTransfer, isLocked, or a pending slot claim,
+// callers spin-yield until it completes (not formally lock-free).
 func (m *Map[K, V]) migrateBin(oldTbl, newTbl *Table[K, V], i int) {
 	for {
 		hdr := atomic.LoadUint64(&oldTbl.bins[i].header)
@@ -185,7 +190,9 @@ func (m *Map[K, V]) migrateBin(oldTbl, newTbl *Table[K, V], i int) {
 	}
 }
 
-// insertMigrated is a simplified, lock-free insert optimized for resizing destinations.
+// insertMigrated is a mutex-free insert helper optimized for resizing destinations.
+// It uses CAS-based primary slot transitions and the destination bin's spinlock
+// bit for overflow links (not formally lock-free).
 func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 	var attempts int
 	for {

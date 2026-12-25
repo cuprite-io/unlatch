@@ -1,7 +1,7 @@
 # unlatch
 
 <p align="center">
-  <b>High-concurrency lock-free hashmap for Go.</b>
+  <b>High-concurrency mutex-free hashmap for Go.</b>
 </p>
 
 <p align="center">
@@ -9,12 +9,12 @@
 </p>
 
 <p align="center">
-  <code>unlatch</code> is a highly concurrent, lock-free hashmap for Go, designed to improve throughput as core counts increase by avoiding a single global lock, although actual scaling depends on contention, hardware, and workload and is not linear. It offers concurrent safety while keeping read overhead low under thread contention.
+  <code>unlatch</code> is a highly concurrent, mutex-free hashmap for Go (not formally lock-free or wait-free), designed to improve throughput as core counts increase by avoiding a single global lock, although actual scaling depends on contention, hardware, and workload and is not linear. It offers concurrent safety while keeping read overhead low under thread contention.
 </p>
 
 > **⚠️ Experimental — not production-ready**
 >
-> `unlatch` is under active development. Its API and semantics may change without notice. A known concurrency bug (duplicate entries under same-key contention) is under active fix. Do not use this library in production yet.
+> `unlatch` is under active development. Its API and semantics may change without notice. Resize, `Clear`, `Range`, and link-pool lifecycle audits are still in progress. Do not use this library in production yet.
 
 **Known limitations:**
 
@@ -29,7 +29,7 @@
 ## ✨ Key Features
 
 - **Optimistic Reads**: Optimistic versioned read paths execute zero memory writes and take no locks. If a concurrent writer updates the bin mid-read, the read retries until it observes a stable version, so an individual read is not guaranteed to finish within a bounded number of steps under continuous contention.
-- **Lock-Free Writes**: Employs a CAS-based 2-Phase Commit (2PC) write and insert protocol.
+- **Mutex-Free Writes**: Uses CAS-based two-phase transitions for primary slots and a fine-grained per-bin spinlock bit for overflow link chains (no `sync.Mutex`, though not formally lock-free).
 - **Cache-Line Optimized Buckets**: Bins and overflow buckets are aligned and padded to 64 bytes to minimize CPU L1 cache-line fetch overhead.
 - **Cooperative Resizing**: Table migration is chunked into 64-bin strides, enabling concurrent writer threads to help migrate bins cooperatively during resizes. Resizing states are localized to prevent cross-phase race conditions.
 - **Boxed Atomic Entries**: Keys and values are boxed in heap-allocated entries to enable atomic pointer swaps, preventing torn reads and satisfying Go's race detector.
@@ -110,8 +110,8 @@ While `unlatch` is optimized for high concurrency and low latency, its architect
    - **Impact**: Under pathological key collision patterns (e.g. hash collision attacks) or severely under-provisioned initial capacities, link pool exhaustion will trigger a cooperative table resize to redistribute keys even before reaching the target load factor threshold.
 
 5. **Cooperative Resize Overhead on Writers**:
-   - **Trade-off**: Resizing is fully non-blocking and decentralized, chunked into 64-bin strides.
-   - **Impact**: Readers do not participate in migration: migrated (`DoneTransfer`) bins redirect to the next table after confirming the source table is still active (otherwise the lookup retries on the active table), while a lookup encountering a bin mid-transfer (`InTransfer`) resolves against the frozen source bin or retries if the header changes. Concurrent writers temporarily assist in migrating bins, causing a brief latency spike for write operations during active expansion.
+   - **Trade-off**: Resizing is decentralized and cooperative (no global mutex), chunked into 64-bin strides.
+   - **Impact**: Readers do not participate in migration: migrated (`DoneTransfer`) bins redirect to the next table after confirming the source table is still active (otherwise the lookup retries on the active table), while a lookup encountering a bin mid-transfer (`InTransfer`) resolves against the frozen source bin or retries if the header changes. Concurrent writers temporarily assist in migrating bins, causing a brief latency spike for write operations during active expansion. Progress is not formally lock-free: if a goroutine stalls indefinitely or panics while holding a bin lock bit, slot claim, `resizeInProgress`, or `InTransfer` bin ownership, waiting helpers and readers hang.
 
 ## 📄 License
 

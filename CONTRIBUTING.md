@@ -11,7 +11,7 @@ First off, thank you for considering contributing to Unlatch! It's people like y
 
 ## Feature Freeze
 
-New features are frozen until the current correctness work is complete: duplicate-key correctness, resize/`Clear`/`Range` semantics, and link-pool lifecycle. Bug fixes, tests, and documentation changes remain welcome. Please do not open pull requests adding new API surface or features during the freeze.
+New features are frozen until the current correctness work is complete: resize/`Clear`/`Range` semantics and link-pool lifecycle. (Duplicate-key correctness and the primary `Delete` nil-store race have been fixed.) Bug fixes, tests, and documentation changes remain welcome. Please do not open pull requests adding new API surface or features during the freeze.
 
 ## Development Workflow
 

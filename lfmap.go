@@ -5,7 +5,9 @@ import (
 	"unsafe"
 )
 
-// Map is a high-performance, lock-free concurrent hashmap using a 64-bit packed header.
+// Map is a high-performance, mutex-free concurrent hashmap using a 64-bit packed header
+// with CAS-based primary slot transitions and a per-bin spinlock bit for overflow links
+// (not formally lock-free or wait-free).
 type Map[K comparable, V any] struct {
 	table            unsafe.Pointer // *Table[K, V] - Active hash table
 	nextTable        unsafe.Pointer // *Table[K, V] - Temporary table during resize
@@ -55,7 +57,7 @@ func WithHasher[K comparable](h Hasher[K]) Option {
 	})
 }
 
-// New creates a new highly concurrent, lock-free Map with the provided configuration options.
+// New creates a new mutex-free concurrent Map with the provided configuration options.
 func New[K comparable, V any](opts ...Option) *Map[K, V] {
 	cfg := &mapOptions{
 		initialCapacity: 32, // default starting capacity (must be power of 2)

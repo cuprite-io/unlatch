@@ -298,7 +298,8 @@ func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
 	}
 }
 
-// Put associates key with value. Operates lock-free.
+// Put associates key with value. Uses CAS-based primary slot transitions and a
+// per-bin spinlock bit for overflow links (not formally lock-free).
 func (m *Map[K, V]) Put(key K, value V) {
 	hash := m.hasher(key)
 	sig := uint8(hash >> 56)
@@ -725,7 +726,9 @@ func (m *Map[K, V]) Put(key K, value V) {
 	}
 }
 
-// Delete removes the key and returns its old value and success status. Operates lock-free.
+// Delete removes the key and returns its old value and success status. Uses
+// CAS-based primary slot transitions and a per-bin spinlock bit for overflow
+// links (not formally lock-free).
 func (m *Map[K, V]) Delete(key K) (V, bool) {
 	hash := m.hasher(key)
 	sig := uint8(hash >> 56)

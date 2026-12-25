@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cuprite-io/unlatch"
 )
@@ -428,5 +429,103 @@ func TestConcurrentSameKeyHammer(t *testing.T) {
 		if gk != i || gw < 0 || gw >= workers || gs == 0 || gs > maxSeq[gw][i] {
 			t.Errorf("key %q holds invalid value %#x (keyIdx=%d, worker=%d, seq=%d)", k, v, gk, gw, gs)
 		}
+	}
+}
+
+func TestConcurrentResizeLiveness(t *testing.T) {
+	// Start from a tiny capacity with a low load factor to force continuous
+	// table doublings while Put, Get, and Delete run concurrently.
+	m := unlatch.New[int, int](unlatch.WithCapacity(2), unlatch.WithLoadFactor(0.25))
+
+	const (
+		workers       = 8
+		keysPerWorker = 600
+	)
+
+	var (
+		badGets    atomic.Int64
+		badDeletes atomic.Int64
+		wg         sync.WaitGroup
+	)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			base := workerID * keysPerWorker
+			for i := 0; i < keysPerWorker; i++ {
+				k := base + i
+				v1 := k*3 + 1
+				v2 := k*7 + 2
+
+				m.Put(k, v1)
+				if got, ok := m.Get(k); ok && got != v1 && got != v2 {
+					badGets.Add(1)
+				}
+				m.Put(k, v2)
+				if i%3 == 0 {
+					if got, ok := m.Delete(k); ok && got != v1 && got != v2 {
+						badDeletes.Add(1)
+					}
+				}
+			}
+		}(w)
+	}
+
+	// Concurrent readers scanning across the growing key space during resizes.
+	for w := 0; w < workers/2; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			totalKeys := workers * keysPerWorker
+			for i := 0; i < keysPerWorker*2; i++ {
+				k := (workerID*131 + i*17) % totalKeys
+				if got, ok := m.Get(k); ok && got != k*3+1 && got != k*7+2 {
+					badGets.Add(1)
+				}
+			}
+		}(w)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("TestConcurrentResizeLiveness timed out during continuous resizing")
+	}
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Get during continuous resizing", n)
+	}
+	if n := badDeletes.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Delete during continuous resizing", n)
+	}
+
+	seen := assertQuiescentInvariants(t, m)
+	expected := 0
+	for w := 0; w < workers; w++ {
+		base := w * keysPerWorker
+		for i := 0; i < keysPerWorker; i++ {
+			k := base + i
+			v, ok := seen[k]
+			if i%3 == 0 {
+				if ok {
+					t.Errorf("key %d present after Delete with value %d", k, v)
+				}
+				continue
+			}
+			expected++
+			if !ok || v != k*7+2 {
+				t.Errorf("key %d = (%d, %v), want (%d, true)", k, v, ok, k*7+2)
+			}
+		}
+	}
+	if len(seen) != expected {
+		t.Errorf("distinct key count = %d, want %d", len(seen), expected)
 	}
 }
