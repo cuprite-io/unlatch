@@ -720,3 +720,80 @@ func TestClearResetsToInitialCapacity(t *testing.T) {
 		t.Errorf("valid entries after Clear = %d, want 0", got)
 	}
 }
+
+// TestRangeDuringResizeSeesCapturedKeys verifies that Range continues to see
+// all pre-resize keys in its captured source table even after every bin is
+// migrated (DoneTransfer) and m.table swaps to a new table mid-iteration.
+func TestRangeDuringResizeSeesCapturedKeys(t *testing.T) {
+	m := New[int, int](WithCapacity(8), WithLoadFactor(0.90))
+	const preKeys = 16
+	for k := 0; k < preKeys; k++ {
+		m.Put(k, k*10)
+	}
+	oldTbl := m.activeTable()
+	if len(oldTbl.bins) != 8 {
+		t.Fatalf("setup: expected 8 bins before resize, got %d", len(oldTbl.bins))
+	}
+
+	seen := make(map[int]int)
+	counts := make(map[int]int)
+	triggered := false
+	m.Range(func(k, v int) bool {
+		if !triggered {
+			triggered = true
+			// Force full migration and swap while Range is still scanning oldTbl.
+			m.triggerResize(oldTbl)
+			if m.activeTable() == oldTbl {
+				t.Error("setup: triggerResize did not swap active table")
+			}
+			// Mutate the new table; oldTbl remains intact for this Range call.
+			m.Put(999, 9990)
+			m.Delete(0)
+			m.Delete(1)
+		}
+		counts[k]++
+		seen[k] = v
+		return true
+	})
+
+	if !triggered {
+		t.Fatal("Range did not visit any keys")
+	}
+	if _, ok := seen[999]; ok {
+		t.Errorf("Range unexpectedly visited post-swap key 999 in captured old table")
+	}
+	for k := 0; k < preKeys; k++ {
+		if counts[k] != 1 {
+			t.Errorf("Range visited pre-resize key %d %d times, want 1", k, counts[k])
+		}
+		if got := seen[k]; got != k*10 {
+			t.Errorf("Range saw key %d = %d, want %d", k, got, k*10)
+		}
+	}
+	if v, ok := m.Get(999); !ok || v != 9990 {
+		t.Errorf("Get(999) = (%d, %v), want (9990, true)", v, ok)
+	}
+	if got := assertMapQuiescent(t, m); got != preKeys-1 {
+		t.Errorf("valid entries = %d, want %d", got, preKeys-1)
+	}
+}
+
+// TestRangeEarlyExit verifies that Range stops immediately when f returns false.
+func TestRangeEarlyExit(t *testing.T) {
+	m := New[int, int]()
+	for k := 0; k < 10; k++ {
+		m.Put(k, k)
+	}
+
+	visited := 0
+	m.Range(func(_, _ int) bool {
+		visited++
+		return visited < 3
+	})
+	if visited != 3 {
+		t.Errorf("Range visited %d entries, want 3", visited)
+	}
+	if got := assertMapQuiescent(t, m); got != 10 {
+		t.Errorf("valid entries = %d, want 10", got)
+	}
+}

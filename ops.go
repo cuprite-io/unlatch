@@ -969,8 +969,21 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 	}
 }
 
-// Range calls f sequentially for each key and value present in the map.
-// Range is weakly consistent.
+// Range calls f sequentially for each key and value present in the table
+// captured at call start, stopping early if f returns false.
+//
+// Range is weakly consistent and has no linearizable snapshot:
+//   - Iteration order is unspecified.
+//   - Because migration copies entries without clearing the source table,
+//     pre-resize keys in the captured table remain visible even if their bin
+//     becomes InTransfer or DoneTransfer during the scan.
+//   - After a resize or Clear swaps to a new table, writes made to the new
+//     table are not seen by an in-progress Range, and keys deleted or cleared
+//     in the new table may still be visited from the captured table.
+//   - Concurrent mutations in the captured table may cause keys to be missed,
+//     seen updated, or visited more than once (for example, if deleted and
+//     reinserted into a later slot or overflow link of the same bin).
+//   - Published entries are immutable, so yielded key/value pairs are never torn.
 func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 	tbl := m.activeTable()
 	for i := range tbl.bins {
