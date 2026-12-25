@@ -10,7 +10,7 @@ const (
 	stateEmpty     = 0 // Slot is empty and reusable
 	stateTryInsert = 1 // Slot is claimed for insertion but not yet valid/published
 	stateValid     = 2 // Slot contains valid, readable key-value data
-	stateUpdating  = 3 // Slot is being updated in-place (used to block readers)
+	stateUpdating  = 3 // Slot is claimed for in-place update or delete (blocks concurrent access)
 
 	binNormal       = 0 // Bin is active and operating normally
 	binInTransfer   = 1 // Bin is currently being migrated to the new table

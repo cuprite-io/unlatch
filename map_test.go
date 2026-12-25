@@ -3,6 +3,7 @@ package unlatch_test
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cuprite-io/unlatch"
@@ -294,6 +295,127 @@ func TestConcurrentSameKeyNoDuplicates(t *testing.T) {
 		}
 		if _, ok := m.Get(k); !ok {
 			t.Errorf("Get(%q) missing after concurrent puts", k)
+		}
+	}
+}
+
+func TestConcurrentSameKeyHammer(t *testing.T) {
+	const (
+		numKeys      = 10
+		workers      = 8
+		opsPerWorker = 200000
+	)
+
+	m := unlatch.New[string, uint64]()
+
+	keys := make([]string, numKeys)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("hot-%d", i)
+	}
+
+	encode := func(keyIdx, workerID int, seq uint64) uint64 {
+		return (uint64(keyIdx+1) << 40) | (uint64(workerID+1) << 32) | seq
+	}
+	decode := func(val uint64) (keyIdx, workerID int, seq uint64) {
+		keyIdx = int(val>>40) - 1
+		workerID = int((val>>32)&0xFF) - 1
+		seq = val & 0xFFFFFFFF
+		return keyIdx, workerID, seq
+	}
+
+	var (
+		maxSeq     [workers][numKeys]uint64
+		badGets    atomic.Int64
+		badDeletes atomic.Int64
+		wg         sync.WaitGroup
+	)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			var keySeq [numKeys]uint64
+			state := uint64(workerID+1) * 0x9e3779b97f4a7c15
+			for range opsPerWorker {
+				// Per-worker xorshift64 avoids global rand mutex contention.
+				state ^= state << 13
+				state ^= state >> 7
+				state ^= state << 17
+
+				keyIdx := int(state % numKeys)
+				key := keys[keyIdx]
+				op := (state >> 8) % 10
+
+				switch {
+				case op < 4: // 40% Put
+					keySeq[keyIdx]++
+					m.Put(key, encode(keyIdx, workerID, keySeq[keyIdx]))
+				case op < 8: // 40% Get
+					if v, ok := m.Get(key); ok {
+						gk, gw, gs := decode(v)
+						if gk != keyIdx || gw < 0 || gw >= workers || gs == 0 || gs > opsPerWorker {
+							badGets.Add(1)
+						}
+					}
+				default: // 20% Delete
+					if v, ok := m.Delete(key); ok {
+						gk, gw, gs := decode(v)
+						if gk != keyIdx || gw < 0 || gw >= workers || gs == 0 || gs > opsPerWorker {
+							badDeletes.Add(1)
+						}
+					}
+				}
+			}
+			maxSeq[workerID] = keySeq
+		}(w)
+	}
+	wg.Wait()
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Get", n)
+	}
+	if n := badDeletes.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Delete", n)
+	}
+
+	seen := make(map[string]uint64, numKeys)
+	counts := make(map[string]int, numKeys)
+	total := 0
+	m.Range(func(key string, val uint64) bool {
+		counts[key]++
+		seen[key] = val
+		total++
+		return true
+	})
+
+	if size := m.Size(); size != total {
+		t.Errorf("Size() = %d, Range visited %d entries", size, total)
+	}
+	if total != len(counts) {
+		t.Errorf("Range visited %d total entries for %d distinct keys", total, len(counts))
+	}
+
+	for i, k := range keys {
+		switch counts[k] {
+		case 0:
+			if v, ok := m.Get(k); ok {
+				t.Errorf("Get(%q) = (%#x, true), want absent after Range missed it", k, v)
+			}
+		case 1:
+			v, ok := m.Get(k)
+			if !ok {
+				t.Errorf("Get(%q) missing after Range saw it", k)
+				continue
+			}
+			if v != seen[k] {
+				t.Errorf("Get(%q) = %#x, Range saw %#x", k, v, seen[k])
+			}
+			gk, gw, gs := decode(v)
+			if gk != i || gw < 0 || gw >= workers || gs == 0 || gs > maxSeq[gw][i] {
+				t.Errorf("key %q holds invalid value %#x (keyIdx=%d, worker=%d, seq=%d)", k, v, gk, gw, gs)
+			}
+		default:
+			t.Errorf("Range visited key %q %d times, want 0 or 1", k, counts[k])
 		}
 	}
 }

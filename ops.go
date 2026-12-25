@@ -775,12 +775,27 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 			ptr := (*entry[K, V])(atomic.LoadPointer(&tbl.bins[bIdx].entries[0]))
 			if ptr != nil && ptr.key == key {
 				val := ptr.value
-				newHdr := setSlotState(hdr, 0, stateEmpty)
-				newHdr = setTopHash(newHdr, 0, 0)
-				newHdr = incVersion(newHdr)
-
-				if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, newHdr) {
+				// Two-phase delete: claim the slot with stateUpdating before
+				// clearing entries[0] so a concurrent Put cannot reuse the
+				// slot and have its newly published pointer wiped to nil.
+				claimHdr := setSlotState(hdr, 0, stateUpdating)
+				if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, claimHdr) {
 					atomic.StorePointer(&tbl.bins[bIdx].entries[0], nil)
+
+					finalHdr := setSlotState(claimHdr, 0, stateEmpty)
+					finalHdr = setTopHash(finalHdr, 0, 0)
+					finalHdr = incVersion(finalHdr)
+					if !atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, claimHdr, finalHdr) {
+						for {
+							currHdr := atomic.LoadUint64(&tbl.bins[bIdx].header)
+							targetHdr := setSlotState(currHdr, 0, stateEmpty)
+							targetHdr = setTopHash(targetHdr, 0, 0)
+							targetHdr = incVersion(targetHdr)
+							if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, currHdr, targetHdr) {
+								break
+							}
+						}
+					}
 					m.size.add(hash, -1)
 					return val, true
 				}
@@ -791,12 +806,24 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 			ptr := (*entry[K, V])(atomic.LoadPointer(&tbl.bins[bIdx].entries[1]))
 			if ptr != nil && ptr.key == key {
 				val := ptr.value
-				newHdr := setSlotState(hdr, 1, stateEmpty)
-				newHdr = setTopHash(newHdr, 1, 0)
-				newHdr = incVersion(newHdr)
-
-				if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, newHdr) {
+				claimHdr := setSlotState(hdr, 1, stateUpdating)
+				if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, claimHdr) {
 					atomic.StorePointer(&tbl.bins[bIdx].entries[1], nil)
+
+					finalHdr := setSlotState(claimHdr, 1, stateEmpty)
+					finalHdr = setTopHash(finalHdr, 1, 0)
+					finalHdr = incVersion(finalHdr)
+					if !atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, claimHdr, finalHdr) {
+						for {
+							currHdr := atomic.LoadUint64(&tbl.bins[bIdx].header)
+							targetHdr := setSlotState(currHdr, 1, stateEmpty)
+							targetHdr = setTopHash(targetHdr, 1, 0)
+							targetHdr = incVersion(targetHdr)
+							if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, currHdr, targetHdr) {
+								break
+							}
+						}
+					}
 					m.size.add(hash, -1)
 					return val, true
 				}
@@ -807,12 +834,24 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 			ptr := (*entry[K, V])(atomic.LoadPointer(&tbl.bins[bIdx].entries[2]))
 			if ptr != nil && ptr.key == key {
 				val := ptr.value
-				newHdr := setSlotState(hdr, 2, stateEmpty)
-				newHdr = setTopHash(newHdr, 2, 0)
-				newHdr = incVersion(newHdr)
-
-				if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, newHdr) {
+				claimHdr := setSlotState(hdr, 2, stateUpdating)
+				if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, claimHdr) {
 					atomic.StorePointer(&tbl.bins[bIdx].entries[2], nil)
+
+					finalHdr := setSlotState(claimHdr, 2, stateEmpty)
+					finalHdr = setTopHash(finalHdr, 2, 0)
+					finalHdr = incVersion(finalHdr)
+					if !atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, claimHdr, finalHdr) {
+						for {
+							currHdr := atomic.LoadUint64(&tbl.bins[bIdx].header)
+							targetHdr := setSlotState(currHdr, 2, stateEmpty)
+							targetHdr = setTopHash(targetHdr, 2, 0)
+							targetHdr = incVersion(targetHdr)
+							if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, currHdr, targetHdr) {
+								break
+							}
+						}
+					}
 					m.size.add(hash, -1)
 					return val, true
 				}
