@@ -1,6 +1,7 @@
 package unlatch
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -393,5 +394,183 @@ func TestInsertMigratedConcurrentSameKey(t *testing.T) {
 	}
 	if got := assertTableQuiescent(t, tbl); got != 1 {
 		t.Errorf("valid entries = %d, want 1", got)
+	}
+}
+
+// TestConcurrentLinkExhaustionResize forces every resize to come from the
+// link-pool exhaustion path (never load factor): with capacity 32 (96 primary
+// slots, 15 usable link buckets = 48 colliding entries) and loadFactor 1.0,
+// 80 colliding keys (56 surviving after deletes) can only succeed by resizing
+// 32 -> 64 -> 128 -> 256.
+func TestConcurrentLinkExhaustionResize(t *testing.T) {
+	const fixedHash = uint64(0x55) << 56
+	m := New[string, int](
+		WithCapacity(32),
+		WithLoadFactor(1.0),
+		WithHasher(func(string) uint64 { return fixedHash }),
+	)
+
+	const (
+		workers       = 8
+		keysPerWorker = 10 // 80 total colliding keys (56 live > 48 max before resize, <= 96 load limit)
+	)
+
+	var (
+		badGets    atomic.Int64
+		badDeletes atomic.Int64
+		wg         sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := 0; i < keysPerWorker; i++ {
+				id := workerID*keysPerWorker + i
+				k := fmt.Sprintf("collide-%d", id)
+				v1 := id*3 + 1
+				v2 := id*7 + 2
+
+				m.Put(k, v1)
+				if got, ok := m.Get(k); ok && got != v1 && got != v2 {
+					badGets.Add(1)
+				}
+				m.Put(k, v2)
+				if i%4 == 0 {
+					if got, ok := m.Delete(k); ok && got != v1 && got != v2 {
+						badDeletes.Add(1)
+					}
+				}
+			}
+		}(w)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("TestConcurrentLinkExhaustionResize timed out")
+	}
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Get", n)
+	}
+	if n := badDeletes.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Delete", n)
+	}
+
+	tbl := m.activeTable()
+	if got := len(tbl.bins); got < 256 {
+		t.Errorf("active table bins = %d, want >= 256 (link exhaustion should expand past 128)", got)
+	}
+
+	expected := 0
+	for w := 0; w < workers; w++ {
+		for i := 0; i < keysPerWorker; i++ {
+			id := w*keysPerWorker + i
+			k := fmt.Sprintf("collide-%d", id)
+			v, ok := m.Get(k)
+			if i%4 == 0 {
+				if ok {
+					t.Errorf("key %q present after Delete with value %d", k, v)
+				}
+				continue
+			}
+			expected++
+			if !ok || v != id*7+2 {
+				t.Errorf("Get(%q) = (%d, %v), want (%d, true)", k, v, ok, id*7+2)
+			}
+		}
+	}
+	if got := assertMapQuiescent(t, m); got != expected {
+		t.Errorf("valid entries = %d, want %d", got, expected)
+	}
+}
+
+// TestConcurrentLoadFactorResize exercises concurrent helpers when resizes are
+// triggered via the load-factor path from a small initial capacity.
+func TestConcurrentLoadFactorResize(t *testing.T) {
+	m := New[int, int](WithCapacity(8), WithLoadFactor(0.50))
+
+	const (
+		workers       = 8
+		keysPerWorker = 200 // 1600 distinct keys -> repeated load-factor doublings
+	)
+
+	var (
+		badGets    atomic.Int64
+		badDeletes atomic.Int64
+		wg         sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			base := workerID * keysPerWorker
+			for i := 0; i < keysPerWorker; i++ {
+				k := base + i
+				v1 := k*3 + 1
+				v2 := k*7 + 2
+
+				m.Put(k, v1)
+				if got, ok := m.Get(k); ok && got != v1 && got != v2 {
+					badGets.Add(1)
+				}
+				m.Put(k, v2)
+				if i%4 == 0 {
+					if got, ok := m.Delete(k); ok && got != v1 && got != v2 {
+						badDeletes.Add(1)
+					}
+				}
+			}
+		}(w)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("TestConcurrentLoadFactorResize timed out")
+	}
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Get", n)
+	}
+	if n := badDeletes.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Delete", n)
+	}
+
+	tbl := m.activeTable()
+	if got := len(tbl.bins); got < 512 {
+		t.Errorf("active table bins = %d, want >= 512 after load-factor growth", got)
+	}
+
+	expected := 0
+	for w := 0; w < workers; w++ {
+		base := w * keysPerWorker
+		for i := 0; i < keysPerWorker; i++ {
+			k := base + i
+			v, ok := m.Get(k)
+			if i%4 == 0 {
+				if ok {
+					t.Errorf("key %d present after Delete with value %d", k, v)
+				}
+				continue
+			}
+			expected++
+			if !ok || v != k*7+2 {
+				t.Errorf("Get(%d) = (%d, %v), want (%d, true)", k, v, ok, k*7+2)
+			}
+		}
+	}
+	if got := assertMapQuiescent(t, m); got != expected {
+		t.Errorf("valid entries = %d, want %d", got, expected)
 	}
 }

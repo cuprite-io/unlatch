@@ -341,7 +341,12 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 				currIdx = atomic.LoadUint32(&link.nextIdx)
 			}
 
-			// Allocate new link
+			// Allocate new link.
+			// Under a deterministic hasher while doubling (len(newTbl.links) >=
+			// len(oldTbl.links)), splitting one bin into two never requires more
+			// link buckets than the old bin held, so newLinkIdx == 0 is only
+			// reachable if a custom hasher violates determinism (merging bins)
+			// or if future shrinking reduces len(links).
 			newLinkIdx := t.allocLink()
 			if newLinkIdx == 0 {
 				for {
