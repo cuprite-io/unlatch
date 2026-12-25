@@ -49,12 +49,20 @@ type Table[K comparable, V any] struct {
 	links        []linkBucket[K, V]
 	linkNext     uint32 // Atomic index counter for allocating link buckets from links pool
 	capacityMask uint64 // (Capacity - 1) for fast bitwise modulo indexing
-	resizeIdx    int64  // Atomic stride counter for resizing progress
-	resizeCount  int64  // Atomic bin migration counter for finalizing resize
+	resizeIdx    int64          // Atomic stride counter for resizing progress
+	resizeCount  int64          // Atomic bin migration counter for finalizing resize
+	size         *stripeCounter // Striped size counter shared across resizes, replaced on Clear
+	clearing     uint32         // Atomic flag (0 or 1): when 1, migrateBin drains bins without copying
 }
 
-// newTable creates and preallocates a Table with capacity bins.
+// newTable creates and preallocates a Table with capacity bins and a fresh size counter.
 func newTable[K comparable, V any](capacity int) *Table[K, V] {
+	return newTableWithSize[K, V](capacity, &stripeCounter{})
+}
+
+// newTableWithSize creates and preallocates a Table reusing an existing size counter
+// (used by normal resizes so in-flight writes keep updating the active counter).
+func newTableWithSize[K comparable, V any](capacity int, size *stripeCounter) *Table[K, V] {
 	bins := make([]bin[K, V], capacity)
 	// preallocate links pool (12.5% of bin count, minimum 16)
 	linksSize := capacity / 8
@@ -66,6 +74,7 @@ func newTable[K comparable, V any](capacity int) *Table[K, V] {
 		bins:         bins,
 		links:        links,
 		capacityMask: uint64(capacity - 1),
+		size:         size,
 	}
 }
 

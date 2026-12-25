@@ -574,3 +574,125 @@ func TestConcurrentLoadFactorResize(t *testing.T) {
 		t.Errorf("valid entries = %d, want %d", got, expected)
 	}
 }
+
+// TestClearIsolatesPreClearCounter verifies that a delayed size counter update
+// on a table orphaned by Clear (even after a preceding resize that shared the
+// counter) never corrupts the new table's Size().
+func TestClearIsolatesPreClearCounter(t *testing.T) {
+	m := New[string, int](WithCapacity(8))
+	t0 := m.activeTable()
+	m.Put("a", 1)
+	m.triggerResize(t0) // t1 shares t0.size
+
+	m.Clear() // t2 gets a fresh zeroed counter
+
+	// Simulate a delayed Put on t0 finishing its counter update after Clear.
+	t0.size.add(123, 1)
+
+	if got := m.Size(); got != 0 {
+		t.Errorf("Size() = %d after delayed pre-clear counter add, want 0", got)
+	}
+	if got := assertMapQuiescent(t, m); got != 0 {
+		t.Errorf("valid entries = %d after Clear, want 0", got)
+	}
+}
+
+// TestConcurrentClearWithResize exercises concurrent Clear, Put, Get, Delete,
+// and continuous resizing from a small initial capacity.
+func TestConcurrentClearWithResize(t *testing.T) {
+	m := New[int, int](WithCapacity(8), WithLoadFactor(0.50))
+
+	const (
+		writers      = 6
+		clearers     = 2
+		opsPerWorker = 400
+		keySpace     = 400
+	)
+
+	var (
+		badGets    atomic.Int64
+		badDeletes atomic.Int64
+		wg         sync.WaitGroup
+	)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < opsPerWorker; i++ {
+				k := (id*73 + i) % keySpace
+				v := k*5 + 3
+				m.Put(k, v)
+				if got, ok := m.Get(k); ok && got != v {
+					badGets.Add(1)
+				}
+				if i%5 == 0 {
+					if got, ok := m.Delete(k); ok && got != v {
+						badDeletes.Add(1)
+					}
+				}
+			}
+		}(w)
+	}
+	for c := 0; c < clearers; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				m.Clear()
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("TestConcurrentClearWithResize timed out")
+	}
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Get", n)
+	}
+	if n := badDeletes.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Delete", n)
+	}
+	assertMapQuiescent(t, m)
+
+	m.Clear()
+	if got := assertMapQuiescent(t, m); got != 0 {
+		t.Errorf("valid entries = %d after final Clear, want 0", got)
+	}
+}
+
+// TestResizeIgnoresSelfNextTable simulates the finalization window between
+// storing m.table = newTbl and clearing m.nextTable = nil, where both fields
+// temporarily point to the new table. Neither helpResize nor triggerResize
+// may migrate the table into itself.
+func TestResizeIgnoresSelfNextTable(t *testing.T) {
+	m := New[string, int](WithCapacity(8))
+	m.Put("a", 1)
+	curTbl := m.activeTable()
+
+	atomic.StoreUint32(&m.resizeInProgress, 1)
+	atomic.StorePointer(&m.nextTable, unsafe.Pointer(curTbl))
+
+	m.helpResize(curTbl, 0)
+	m.triggerResize(curTbl)
+
+	if idx := atomic.LoadInt64(&curTbl.resizeIdx); idx != 0 {
+		t.Errorf("curTbl.resizeIdx = %d after self-nextTable window, want 0", idx)
+	}
+	if cnt := atomic.LoadInt64(&curTbl.resizeCount); cnt != 0 {
+		t.Errorf("curTbl.resizeCount = %d after self-nextTable window, want 0", cnt)
+	}
+
+	atomic.StorePointer(&m.nextTable, nil)
+	atomic.StoreUint32(&m.resizeInProgress, 0)
+	if got := assertMapQuiescent(t, m); got != 1 {
+		t.Errorf("valid entries = %d, want 1", got)
+	}
+}

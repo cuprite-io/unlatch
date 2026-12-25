@@ -548,7 +548,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 						}
 					}
 				}
-				m.size.add(hash, 1)
+				tbl.size.add(hash, 1)
 				m.checkResize(tbl)
 				return
 			}
@@ -573,7 +573,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 						}
 					}
 				}
-				m.size.add(hash, 1)
+				tbl.size.add(hash, 1)
 				m.checkResize(tbl)
 				return
 			}
@@ -598,7 +598,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 						}
 					}
 				}
-				m.size.add(hash, 1)
+				tbl.size.add(hash, 1)
 				m.checkResize(tbl)
 				return
 			}
@@ -637,7 +637,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 							break
 						}
 					}
-					m.size.add(hash, 1)
+					tbl.size.add(hash, 1)
 					return
 				}
 				if stL1 == stateEmpty {
@@ -658,7 +658,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 							break
 						}
 					}
-					m.size.add(hash, 1)
+					tbl.size.add(hash, 1)
 					return
 				}
 				if stL2 == stateEmpty {
@@ -679,7 +679,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 							break
 						}
 					}
-					m.size.add(hash, 1)
+					tbl.size.add(hash, 1)
 					return
 				}
 				lastIdx = currIdx
@@ -720,7 +720,7 @@ func (m *Map[K, V]) Put(key K, value V) {
 					break
 				}
 			}
-			m.size.add(hash, 1)
+			tbl.size.add(hash, 1)
 			return
 		}
 	}
@@ -801,7 +801,7 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 							}
 						}
 					}
-					m.size.add(hash, -1)
+					tbl.size.add(hash, -1)
 					return val, true
 				}
 				continue
@@ -829,7 +829,7 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 							}
 						}
 					}
-					m.size.add(hash, -1)
+					tbl.size.add(hash, -1)
 					return val, true
 				}
 				continue
@@ -857,7 +857,7 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 							}
 						}
 					}
-					m.size.add(hash, -1)
+					tbl.size.add(hash, -1)
 					return val, true
 				}
 				continue
@@ -895,7 +895,7 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 								break
 							}
 						}
-						m.size.add(hash, -1)
+						tbl.size.add(hash, -1)
 						return deletedVal, true
 					}
 					found = true
@@ -921,7 +921,7 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 								break
 							}
 						}
-						m.size.add(hash, -1)
+						tbl.size.add(hash, -1)
 						return deletedVal, true
 					}
 					found = true
@@ -947,7 +947,7 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 								break
 							}
 						}
-						m.size.add(hash, -1)
+						tbl.size.add(hash, -1)
 						return deletedVal, true
 					}
 					found = true

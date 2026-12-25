@@ -1,6 +1,7 @@
 package unlatch
 
 import (
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 )
@@ -13,7 +14,6 @@ type Map[K comparable, V any] struct {
 	nextTable        unsafe.Pointer // *Table[K, V] - Temporary table during resize
 	resizeInProgress uint32         // Atomic boolean (0 or 1) indicating if a resize is active
 	hasher           Hasher[K]      // Hash function optimized for key type K
-	size             *stripeCounter  // Striped size counter to avoid write contention
 	maxLoadFactor    float64        // Max load factor threshold before triggering resize
 }
 
@@ -86,7 +86,6 @@ func New[K comparable, V any](opts ...Option) *Map[K, V] {
 	m := &Map[K, V]{
 		table:         unsafe.Pointer(tbl),
 		hasher:        hasher,
-		size:          &stripeCounter{},
 		maxLoadFactor: cfg.loadFactor,
 	}
 	return m
@@ -99,14 +98,28 @@ func (m *Map[K, V]) activeTable() *Table[K, V] {
 
 // Size returns the approximate number of elements in the map.
 func (m *Map[K, V]) Size() int {
-	return int(m.size.sum())
+	return int(m.activeTable().size.sum())
 }
 
-// Clear removes all elements from the map and resets the size counter.
+// Clear removes all elements from the map and resets its size counter.
+// Clear coordinates with concurrent operations and resizes through the resize
+// protocol (binInTransfer/binDoneTransfer) and swaps in a fresh empty table
+// and size counter. Like sync.Map.Clear, it does not provide a global
+// point-in-time snapshot across bins while in flight. Current capacity is retained.
 func (m *Map[K, V]) Clear() {
-	m.size.reset()
-	tbl := m.activeTable()
-	capacity := len(tbl.bins)
-	newTbl := newTable[K, V](capacity)
-	atomic.StorePointer(&m.table, unsafe.Pointer(newTbl))
+	for !atomic.CompareAndSwapUint32(&m.resizeInProgress, 0, 1) {
+		oldTbl := m.activeTable()
+		m.helpResize(oldTbl, 0)
+		runtime.Gosched()
+	}
+
+	oldTbl := m.activeTable()
+	newTbl := newTable[K, V](len(oldTbl.bins))
+	atomic.StoreUint32(&oldTbl.clearing, 1)
+	atomic.StorePointer(&m.nextTable, unsafe.Pointer(newTbl))
+	m.migrateTable(oldTbl, newTbl)
+	// Ensure the final migrator has published newTbl before Clear returns.
+	for m.activeTable() == oldTbl {
+		runtime.Gosched()
+	}
 }

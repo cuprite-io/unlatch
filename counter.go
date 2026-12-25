@@ -34,10 +34,3 @@ func (c *stripeCounter) sum() int64 {
 	}
 	return total
 }
-
-// reset clears all stripes to zero.
-func (c *stripeCounter) reset() {
-	for i := 0; i < numStripes; i++ {
-		atomic.StoreInt64(&c.stripes[i].val, 0)
-	}
-}

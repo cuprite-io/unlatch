@@ -34,32 +34,30 @@ func (m *Map[K, V]) triggerResize(oldTbl *Table[K, V]) {
 		// We are the initiator!
 		oldCap := len(oldTbl.bins)
 		newCap := oldCap * 2
-		newTbl := newTable[K, V](newCap)
+		newTbl := newTableWithSize[K, V](newCap, oldTbl.size)
 
 		atomic.StorePointer(&m.nextTable, unsafe.Pointer(newTbl))
 
 		m.migrateTable(oldTbl, newTbl)
 	} else {
-		// Help migrate only if nextTable belongs to oldTbl.
+		// Help migrate only if nextTable is a distinct table belonging to oldTbl.
+		// Reject nextPtr == oldTbl: between storing m.table = newTbl and clearing
+		// m.nextTable = nil during finalization, both point to the new table.
 		nextPtr := atomic.LoadPointer(&m.nextTable)
-		if m.activeTable() != oldTbl {
+		if nextPtr == nil || nextPtr == unsafe.Pointer(oldTbl) || m.activeTable() != oldTbl {
 			return
 		}
-		if nextPtr != nil {
-			m.migrateTable(oldTbl, (*Table[K, V])(nextPtr))
-		}
+		m.migrateTable(oldTbl, (*Table[K, V])(nextPtr))
 	}
 }
 
 // helpResize is called by writers when they encounter a migrating bin.
 func (m *Map[K, V]) helpResize(oldTbl *Table[K, V], bIdx int) {
 	nextPtr := atomic.LoadPointer(&m.nextTable)
-	if m.activeTable() != oldTbl {
+	if nextPtr == nil || nextPtr == unsafe.Pointer(oldTbl) || m.activeTable() != oldTbl {
 		return
 	}
-	if nextPtr != nil {
-		m.migrateTable(oldTbl, (*Table[K, V])(nextPtr))
-	}
+	m.migrateTable(oldTbl, (*Table[K, V])(nextPtr))
 }
 
 // migrateTable copies all bins from oldTbl to newTbl in strides of 64 bins.
@@ -133,28 +131,12 @@ func (m *Map[K, V]) migrateBin(oldTbl, newTbl *Table[K, V], i int) {
 		newHdr := setBinState(hdr, binInTransfer)
 		if atomic.CompareAndSwapUint64(&oldTbl.bins[i].header, hdr, newHdr) {
 			// We own the migration of this bin!
-			// 1. Copy valid elements from primary bin
-			for s := 0; s < 3; s++ {
-				if getSlotState(hdr, s) == stateValid {
-					ptr := (*entry[K, V])(atomic.LoadPointer(&oldTbl.bins[i].entries[s]))
-					if ptr != nil {
-						key := ptr.key
-						val := ptr.value
-						hash := m.hasher(key)
-						sig := uint8(hash >> 56)
-						newTbl.insertMigrated(key, val, hash, sig)
-					}
-				}
-			}
-
-			// 2. Copy valid elements from overflow link chain
-			linkIdx := atomic.LoadUint32(&oldTbl.bins[i].linkIdx)
-			for linkIdx != 0 {
-				link := &oldTbl.links[linkIdx]
-				states := atomic.LoadUint32(&link.states)
+			// Skip copying when Clear() is draining this table.
+			if atomic.LoadUint32(&oldTbl.clearing) == 0 {
+				// 1. Copy valid elements from primary bin
 				for s := 0; s < 3; s++ {
-					if getLinkSlotState(states, s) == stateValid {
-						ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[s]))
+					if getSlotState(hdr, s) == stateValid {
+						ptr := (*entry[K, V])(atomic.LoadPointer(&oldTbl.bins[i].entries[s]))
 						if ptr != nil {
 							key := ptr.key
 							val := ptr.value
@@ -164,7 +146,26 @@ func (m *Map[K, V]) migrateBin(oldTbl, newTbl *Table[K, V], i int) {
 						}
 					}
 				}
-				linkIdx = atomic.LoadUint32(&link.nextIdx)
+
+				// 2. Copy valid elements from overflow link chain
+				linkIdx := atomic.LoadUint32(&oldTbl.bins[i].linkIdx)
+				for linkIdx != 0 {
+					link := &oldTbl.links[linkIdx]
+					states := atomic.LoadUint32(&link.states)
+					for s := 0; s < 3; s++ {
+						if getLinkSlotState(states, s) == stateValid {
+							ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[s]))
+							if ptr != nil {
+								key := ptr.key
+								val := ptr.value
+								hash := m.hasher(key)
+								sig := uint8(hash >> 56)
+								newTbl.insertMigrated(key, val, hash, sig)
+							}
+						}
+					}
+					linkIdx = atomic.LoadUint32(&link.nextIdx)
+				}
 			}
 
 			// Mark bin as DoneTransfer in old table

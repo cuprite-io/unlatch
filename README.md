@@ -19,7 +19,7 @@
 **Known limitations:**
 
 - `Size()` is approximate while operations are in flight; it is exact only when the map is quiescent.
-- `Clear()` must not be called concurrently with any other operation; concurrent writes may be silently lost.
+- `Clear()` is safe to run concurrently with other operations and resizes (it drains bins through the resize protocol and retains current capacity), though it does not take a global snapshot across bins while in flight.
 - `Range()` is weakly consistent and may miss keys that have already been migrated while a resize is in progress.
 - Every `Put`, including updates to existing keys — allocates a new heap entry.
 - Memory footprint is higher than a native Go map: bins and link buckets are padded to 64 bytes, plus one heap entry per key.
