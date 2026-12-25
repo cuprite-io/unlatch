@@ -20,7 +20,17 @@ func (m *Map[K, V]) checkResize(tbl *Table[K, V]) {
 
 // triggerResize initiates the resizing process if no other thread has done so.
 func (m *Map[K, V]) triggerResize(oldTbl *Table[K, V]) {
+	if m.activeTable() != oldTbl {
+		return
+	}
 	if atomic.CompareAndSwapUint32(&m.resizeInProgress, 0, 1) {
+		// Re-check after claiming resizeInProgress: if another goroutine
+		// completed resizing oldTbl before our CAS, release the flag instead
+		// of publishing a stale nextTable.
+		if m.activeTable() != oldTbl {
+			atomic.StoreUint32(&m.resizeInProgress, 0)
+			return
+		}
 		// We are the initiator!
 		oldCap := len(oldTbl.bins)
 		newCap := oldCap * 2
@@ -30,8 +40,11 @@ func (m *Map[K, V]) triggerResize(oldTbl *Table[K, V]) {
 
 		m.migrateTable(oldTbl, newTbl)
 	} else {
-		// Help migrate if nextTable is ready
+		// Help migrate only if nextTable belongs to oldTbl.
 		nextPtr := atomic.LoadPointer(&m.nextTable)
+		if m.activeTable() != oldTbl {
+			return
+		}
 		if nextPtr != nil {
 			m.migrateTable(oldTbl, (*Table[K, V])(nextPtr))
 		}
@@ -41,6 +54,9 @@ func (m *Map[K, V]) triggerResize(oldTbl *Table[K, V]) {
 // helpResize is called by writers when they encounter a migrating bin.
 func (m *Map[K, V]) helpResize(oldTbl *Table[K, V], bIdx int) {
 	nextPtr := atomic.LoadPointer(&m.nextTable)
+	if m.activeTable() != oldTbl {
+		return
+	}
 	if nextPtr != nil {
 		m.migrateTable(oldTbl, (*Table[K, V])(nextPtr))
 	}

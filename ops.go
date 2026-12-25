@@ -24,11 +24,16 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 		binState := getBinState(hdr)
 
 		if binState == binDoneTransfer {
-			// Redirect lookup to nextTable
+			// Load nextTable, then confirm tbl is still active so we never
+			// follow a nil nextTable or jump ahead to a newer resize's table.
 			nextTbl := (*Table[K, V])(atomic.LoadPointer(&m.nextTable))
+			if m.activeTable() != tbl {
+				continue
+			}
 			if nextTbl != nil {
 				return nextTbl.get(key, hash, sig)
 			}
+			continue
 		}
 
 		if isLocked(hdr) {
@@ -150,15 +155,12 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 			continue // Retry outer loop
 		}
 
-		// Verify version to confirm key was not present
+		// Verify version to confirm key was not present.
+		// If binState == binInTransfer, this bin is frozen with its pre-resize
+		// entries still intact, so a validated miss means the key is absent
+		// from both this table and its migration target.
 		hdr2 := atomic.LoadUint64(&tbl.bins[bIdx].header)
 		if getVersion(hdr2) == ver1 && !isLocked(hdr2) {
-			if binState == binInTransfer {
-				nextTbl := (*Table[K, V])(atomic.LoadPointer(&m.nextTable))
-				if nextTbl != nil {
-					return nextTbl.get(key, hash, sig)
-				}
-			}
 			var zero V
 			return zero, false
 		}

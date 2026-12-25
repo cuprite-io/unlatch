@@ -111,7 +111,7 @@ While `unlatch` is optimized for high concurrency and low latency, its architect
 
 5. **Cooperative Resize Overhead on Writers**:
    - **Trade-off**: Resizing is fully non-blocking and decentralized, chunked into 64-bin strides.
-   - **Impact**: Readers do not participate in migration and are redirected to the new table for migrated bins, although a lookup that encounters a bin mid-transfer may spin or retry until the bin settles. Concurrent writers temporarily assist in migrating bins, causing a brief latency spike for write operations during active expansion.
+   - **Impact**: Readers do not participate in migration: migrated (`DoneTransfer`) bins redirect to the next table after confirming the source table is still active (otherwise the lookup retries on the active table), while a lookup encountering a bin mid-transfer (`InTransfer`) resolves against the frozen source bin or retries if the header changes. Concurrent writers temporarily assist in migrating bins, causing a brief latency spike for write operations during active expansion.
 
 ## 📄 License
 

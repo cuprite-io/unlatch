@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // assertTableQuiescent is a quiescent-only helper that checks raw table
@@ -247,5 +248,74 @@ func TestGetWaitsForInFlightUpdate(t *testing.T) {
 	}
 	if got := assertMapQuiescent(t, m); got != 1 {
 		t.Errorf("valid entries = %d after Get, want 1", got)
+	}
+}
+
+// TestTriggerResizeIgnoresStaleTable verifies that a goroutine delayed before
+// entering triggerResize with an already-replaced table does not wedge
+// resizeInProgress or publish a stale nextTable.
+func TestTriggerResizeIgnoresStaleTable(t *testing.T) {
+	m := New[string, int](WithCapacity(8))
+	oldTbl := m.activeTable()
+	m.Put("a", 1)
+
+	m.triggerResize(oldTbl)
+	curTbl := m.activeTable()
+	if curTbl == oldTbl {
+		t.Fatal("setup: resize did not advance active table")
+	}
+
+	m.triggerResize(oldTbl)
+
+	if r := atomic.LoadUint32(&m.resizeInProgress); r != 0 {
+		t.Errorf("resizeInProgress = %d after stale triggerResize, want 0", r)
+	}
+	if nt := atomic.LoadPointer(&m.nextTable); nt != nil {
+		t.Errorf("nextTable non-nil after stale triggerResize")
+	}
+	if got := m.activeTable(); got != curTbl {
+		t.Errorf("active table changed after stale triggerResize")
+	}
+	if got := assertMapQuiescent(t, m); got != 1 {
+		t.Errorf("valid entries = %d, want 1", got)
+	}
+}
+
+// TestHelpResizeIgnoresStaleTable verifies that helpResize with an old table
+// will not pair that table with a newer resize's nextTable.
+func TestHelpResizeIgnoresStaleTable(t *testing.T) {
+	m := New[string, int](WithCapacity(8))
+	oldTbl := m.activeTable()
+	m.Put("a", 1)
+
+	m.triggerResize(oldTbl)
+	curTbl := m.activeTable()
+	if curTbl == oldTbl {
+		t.Fatal("setup: resize did not advance active table")
+	}
+
+	// Use an unstarted stale table so migrating it would advance resizeIdx and
+	// overwrite m.table if helpResize ignored activeTable().
+	staleTbl := newTable[string, int](len(oldTbl.bins))
+	newerNext := newTable[string, int](len(curTbl.bins) * 2)
+	atomic.StoreUint32(&m.resizeInProgress, 1)
+	atomic.StorePointer(&m.nextTable, unsafe.Pointer(newerNext))
+
+	m.helpResize(staleTbl, 0)
+
+	if idx := atomic.LoadInt64(&staleTbl.resizeIdx); idx != 0 {
+		t.Errorf("staleTbl.resizeIdx = %d, want 0 (helpResize should have returned early)", idx)
+	}
+	if got := m.activeTable(); got != curTbl {
+		t.Errorf("active table changed after stale helpResize")
+	}
+	if got := assertTableQuiescent(t, newerNext); got != 0 {
+		t.Errorf("newerNext received %d entries from stale helpResize, want 0", got)
+	}
+
+	atomic.StorePointer(&m.nextTable, nil)
+	atomic.StoreUint32(&m.resizeInProgress, 0)
+	if got := assertMapQuiescent(t, m); got != 1 {
+		t.Errorf("valid entries = %d, want 1", got)
 	}
 }
