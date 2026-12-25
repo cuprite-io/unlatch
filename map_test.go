@@ -119,6 +119,45 @@ func TestClear(t *testing.T) {
 	}
 }
 
+// assertQuiescentInvariants verifies logical consistency once all workers
+// have joined: Range visits each key at most once, Range count equals
+// Size() and the distinct-key count, and Get finds every key seen by Range.
+//
+// Passing `go test -race` does not prove these invariants: logical races
+// (duplicate entries, zombie Valid slots, size drift) remain race-detector
+// clean when every individual memory access is atomic.
+func assertQuiescentInvariants[K comparable, V any](t *testing.T, m *unlatch.Map[K, V]) map[K]V {
+	t.Helper()
+
+	seen := make(map[K]V)
+	counts := make(map[K]int)
+	total := 0
+	m.Range(func(key K, val V) bool {
+		counts[key]++
+		seen[key] = val
+		total++
+		return true
+	})
+
+	if total != len(counts) {
+		t.Errorf("Range visited %d total entries for %d distinct keys", total, len(counts))
+		for k, c := range counts {
+			if c > 1 {
+				t.Errorf("Range visited key %v %d times, want 1", k, c)
+			}
+		}
+	}
+	if size := m.Size(); size != total {
+		t.Errorf("Size() = %d, Range visited %d entries (%d distinct)", size, total, len(counts))
+	}
+	for k := range seen {
+		if _, ok := m.Get(k); !ok {
+			t.Errorf("Get(%v) missing after Range saw it", k)
+		}
+	}
+	return seen
+}
+
 func TestConcurrentReadsWrites(t *testing.T) {
 	m := unlatch.New[int, int](unlatch.WithCapacity(16))
 
@@ -157,8 +196,9 @@ func TestConcurrentReadsWrites(t *testing.T) {
 	wg.Wait()
 
 	expectedSize := numWorkers * opsPerWorker
-	if size := m.Size(); size != expectedSize {
-		t.Fatalf("Expected final size %d, got %d", expectedSize, size)
+	seen := assertQuiescentInvariants(t, m)
+	if len(seen) != expectedSize {
+		t.Fatalf("Expected final size %d, got %d", expectedSize, len(seen))
 	}
 
 	// Verify all elements are present
@@ -232,7 +272,9 @@ func TestConcurrentResizing(t *testing.T) {
 
 	wg.Wait()
 
-	// Verify that the remaining elements are still intact
+	// Verify quiescent invariants and that the remaining elements are intact.
+	seen := assertQuiescentInvariants(t, m)
+	expectedCount := 0
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("key-%d", i)
 		val, ok := m.Get(key)
@@ -241,14 +283,19 @@ func TestConcurrentResizing(t *testing.T) {
 				t.Errorf("Expected key %s to be deleted, but found val=%v", key, val)
 			}
 		} else if i%2 == 0 {
+			expectedCount++
 			if !ok || val != i*10 {
 				t.Errorf("Expected key %s to exist with value %d, got val=%v, ok=%v", key, i*10, val, ok)
 			}
 		} else {
+			expectedCount++
 			if !ok || val != i {
 				t.Errorf("Expected key %s to exist with value %d, got val=%v, ok=%v", key, i, val, ok)
 			}
 		}
+	}
+	if len(seen) != expectedCount {
+		t.Errorf("distinct key count = %d, want %d", len(seen), expectedCount)
 	}
 }
 
@@ -275,26 +322,13 @@ func TestConcurrentSameKeyNoDuplicates(t *testing.T) {
 	}
 	wg.Wait()
 
-	if size := m.Size(); size != len(keys) {
-		t.Errorf("Size() = %d, want %d distinct keys", size, len(keys))
-	}
-
-	seen := make(map[string]int)
-	total := 0
-	m.Range(func(key string, _ int) bool {
-		seen[key]++
-		total++
-		return true
-	})
-	if total != len(keys) {
-		t.Errorf("Range visited %d entries, want %d distinct keys", total, len(keys))
+	seen := assertQuiescentInvariants(t, m)
+	if len(seen) != len(keys) {
+		t.Errorf("distinct key count = %d, want %d", len(seen), len(keys))
 	}
 	for _, k := range keys {
-		if seen[k] != 1 {
-			t.Errorf("Range visited key %q %d times, want exactly 1", k, seen[k])
-		}
-		if _, ok := m.Get(k); !ok {
-			t.Errorf("Get(%q) missing after concurrent puts", k)
+		if _, ok := seen[k]; !ok {
+			t.Errorf("key %q missing from Range after concurrent puts", k)
 		}
 	}
 }
@@ -378,44 +412,21 @@ func TestConcurrentSameKeyHammer(t *testing.T) {
 		t.Errorf("observed %d invalid values from Delete", n)
 	}
 
-	seen := make(map[string]uint64, numKeys)
-	counts := make(map[string]int, numKeys)
-	total := 0
-	m.Range(func(key string, val uint64) bool {
-		counts[key]++
-		seen[key] = val
-		total++
-		return true
-	})
-
-	if size := m.Size(); size != total {
-		t.Errorf("Size() = %d, Range visited %d entries", size, total)
-	}
-	if total != len(counts) {
-		t.Errorf("Range visited %d total entries for %d distinct keys", total, len(counts))
-	}
-
+	seen := assertQuiescentInvariants(t, m)
 	for i, k := range keys {
-		switch counts[k] {
-		case 0:
-			if v, ok := m.Get(k); ok {
-				t.Errorf("Get(%q) = (%#x, true), want absent after Range missed it", k, v)
+		v, ok := seen[k]
+		if !ok {
+			if gv, gok := m.Get(k); gok {
+				t.Errorf("Get(%q) = (%#x, true), want absent after Range missed it", k, gv)
 			}
-		case 1:
-			v, ok := m.Get(k)
-			if !ok {
-				t.Errorf("Get(%q) missing after Range saw it", k)
-				continue
-			}
-			if v != seen[k] {
-				t.Errorf("Get(%q) = %#x, Range saw %#x", k, v, seen[k])
-			}
-			gk, gw, gs := decode(v)
-			if gk != i || gw < 0 || gw >= workers || gs == 0 || gs > maxSeq[gw][i] {
-				t.Errorf("key %q holds invalid value %#x (keyIdx=%d, worker=%d, seq=%d)", k, v, gk, gw, gs)
-			}
-		default:
-			t.Errorf("Range visited key %q %d times, want 0 or 1", k, counts[k])
+			continue
+		}
+		if gv, gok := m.Get(k); gok && gv != v {
+			t.Errorf("Get(%q) = %#x, Range saw %#x", k, gv, v)
+		}
+		gk, gw, gs := decode(v)
+		if gk != i || gw < 0 || gw >= workers || gs == 0 || gs > maxSeq[gw][i] {
+			t.Errorf("key %q holds invalid value %#x (keyIdx=%d, worker=%d, seq=%d)", k, v, gk, gw, gs)
 		}
 	}
 }

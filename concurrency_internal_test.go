@@ -6,28 +6,106 @@ import (
 	"time"
 )
 
-// countingValidEntries is a quiescent-only helper for tests: it counts
-// Valid slots across primary bins and link buckets of a table.
-func countingValidEntries[K comparable, V any](t *Table[K, V]) int {
+// assertTableQuiescent is a quiescent-only helper that checks raw table
+// invariants across primary bins and overflow link buckets: no bin left
+// locked or migrating, no slot left in TryInsert/Updating, no Valid slot
+// with a nil entry pointer (zombie slot), no out-of-bounds or cyclic link
+// indices, and no duplicate keys. It returns the count of Valid entries.
+//
+// Passing `go test -race` does not catch logical races in these invariants.
+func assertTableQuiescent[K comparable, V any](t *testing.T, tbl *Table[K, V]) int {
+	t.Helper()
+
+	seen := make(map[K]int)
 	count := 0
-	for i := range t.bins {
+	visitedLinks := make(map[uint32]bool)
+
+	for i := range tbl.bins {
+		hdr := atomic.LoadUint64(&tbl.bins[i].header)
+		if isLocked(hdr) {
+			t.Errorf("bin[%d] left locked while quiescent (hdr=%#x)", i, hdr)
+		}
+		if bs := getBinState(hdr); bs != binNormal {
+			t.Errorf("bin[%d] left in binState=%d while quiescent", i, bs)
+		}
 		for s := 0; s < 3; s++ {
-			if getSlotState(t.bins[i].header, s) == stateValid {
+			st := getSlotState(hdr, s)
+			switch st {
+			case stateEmpty:
+			case stateValid:
+				ptr := (*entry[K, V])(atomic.LoadPointer(&tbl.bins[i].entries[s]))
+				if ptr == nil {
+					t.Errorf("bin[%d] primary slot %d is stateValid with nil entry pointer", i, s)
+					continue
+				}
+				seen[ptr.key]++
 				count++
+			default:
+				t.Errorf("bin[%d] primary slot %d left in transient state=%d while quiescent", i, s, st)
 			}
 		}
-		linkIdx := t.bins[i].linkIdx
+
+		linkIdx := atomic.LoadUint32(&tbl.bins[i].linkIdx)
 		for linkIdx != 0 {
-			link := &t.links[linkIdx]
+			if linkIdx >= uint32(len(tbl.links)) {
+				t.Errorf("bin[%d] linkIdx=%d out of bounds (len=%d)", i, linkIdx, len(tbl.links))
+				break
+			}
+			if visitedLinks[linkIdx] {
+				t.Errorf("bin[%d] link chain shares or cycles at linkIdx=%d", i, linkIdx)
+				break
+			}
+			visitedLinks[linkIdx] = true
+
+			link := &tbl.links[linkIdx]
+			states := atomic.LoadUint32(&link.states)
 			for s := 0; s < 3; s++ {
-				if getLinkSlotState(link.states, s) == stateValid {
+				st := getLinkSlotState(states, s)
+				switch st {
+				case stateEmpty:
+				case stateValid:
+					ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[s]))
+					if ptr == nil {
+						t.Errorf("bin[%d] link[%d] slot %d is stateValid with nil entry pointer", i, linkIdx, s)
+						continue
+					}
+					seen[ptr.key]++
 					count++
+				default:
+					t.Errorf("bin[%d] link[%d] slot %d left in transient state=%d while quiescent", i, linkIdx, s, st)
 				}
 			}
-			linkIdx = link.nextIdx
+			linkIdx = atomic.LoadUint32(&link.nextIdx)
+		}
+	}
+
+	if count != len(seen) {
+		t.Errorf("raw table has %d Valid entries for %d distinct keys", count, len(seen))
+		for k, c := range seen {
+			if c > 1 {
+				t.Errorf("raw table contains key %v %d times, want 1", k, c)
+			}
 		}
 	}
 	return count
+}
+
+// assertMapQuiescent verifies quiescent map-level state and checks that
+// m.Size() matches the raw count of Valid entries in the active table.
+func assertMapQuiescent[K comparable, V any](t *testing.T, m *Map[K, V]) int {
+	t.Helper()
+
+	if r := atomic.LoadUint32(&m.resizeInProgress); r != 0 {
+		t.Errorf("resizeInProgress = %d while quiescent, want 0", r)
+	}
+	if nt := atomic.LoadPointer(&m.nextTable); nt != nil {
+		t.Errorf("nextTable non-nil while quiescent")
+	}
+	validCount := assertTableQuiescent(t, m.activeTable())
+	if size := m.Size(); size != validCount {
+		t.Errorf("Size() = %d, raw table has %d Valid entries", size, validCount)
+	}
+	return validCount
 }
 
 // claimSlotForUpdate finds the Valid slot holding key in m and claims
@@ -79,7 +157,7 @@ func TestInsertMigratedDuplicateKey(t *testing.T) {
 	tbl.insertMigrated("key", 1, hash, sig)
 	tbl.insertMigrated("key", 2, hash, sig)
 
-	if got := countingValidEntries(tbl); got != 1 {
+	if got := assertTableQuiescent(t, tbl); got != 1 {
 		t.Errorf("valid entries = %d, want exactly 1 for a duplicated migrated key", got)
 	}
 }
@@ -125,6 +203,9 @@ func TestDeleteWaitsForInFlightUpdate(t *testing.T) {
 	if _, ok := m.Get("key"); ok {
 		t.Fatal("key still present after Delete succeeded")
 	}
+	if got := assertMapQuiescent(t, m); got != 0 {
+		t.Errorf("valid entries = %d after Delete, want 0", got)
+	}
 }
 
 // TestGetWaitsForInFlightUpdate simulates a writer that has claimed
@@ -163,5 +244,8 @@ func TestGetWaitsForInFlightUpdate(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Get did not return after update published")
+	}
+	if got := assertMapQuiescent(t, m); got != 1 {
+		t.Errorf("valid entries = %d after Get, want 1", got)
 	}
 }
