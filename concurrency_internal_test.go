@@ -696,3 +696,27 @@ func TestResizeIgnoresSelfNextTable(t *testing.T) {
 		t.Errorf("valid entries = %d, want 1", got)
 	}
 }
+
+// TestClearResetsToInitialCapacity verifies that Clear restores the rounded
+// initial bin count rather than retaining the peak grown capacity.
+func TestClearResetsToInitialCapacity(t *testing.T) {
+	m := New[int, int](WithCapacity(10)) // rounds up to 16
+	if got := len(m.activeTable().bins); got != 16 {
+		t.Fatalf("initial bins = %d, want 16", got)
+	}
+	for i := 0; i < 200; i++ {
+		m.Put(i, i)
+	}
+	if got := len(m.activeTable().bins); got <= 16 {
+		t.Fatalf("setup: expected table to grow past 16 bins, got %d", got)
+	}
+
+	m.Clear()
+
+	if got := len(m.activeTable().bins); got != 16 {
+		t.Errorf("bins after Clear = %d, want initial rounded capacity 16", got)
+	}
+	if got := assertMapQuiescent(t, m); got != 0 {
+		t.Errorf("valid entries after Clear = %d, want 0", got)
+	}
+}

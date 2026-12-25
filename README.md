@@ -19,7 +19,7 @@
 **Known limitations:**
 
 - `Size()` is approximate while operations are in flight; it is exact only when the map is quiescent.
-- `Clear()` is safe to run concurrently with other operations and resizes (it drains bins through the resize protocol and retains current capacity), though it does not take a global snapshot across bins while in flight.
+- `Clear()` is safe to run concurrently with other operations and resizes (draining bins through the resize protocol) and resets capacity back to the initial bin count so prior memory can be reclaimed (pass `WithCapacity` to `New` if you repeatedly clear and refill to a large size). Like `sync.Map.Clear`, it does not take a global snapshot across bins while in flight.
 - `Range()` is weakly consistent and may miss keys that have already been migrated while a resize is in progress.
 - Every `Put`, including updates to existing keys — allocates a new heap entry.
 - Memory footprint is higher than a native Go map: bins and link buckets are padded to 64 bytes, plus one heap entry per key.

@@ -15,6 +15,7 @@ type Map[K comparable, V any] struct {
 	resizeInProgress uint32         // Atomic boolean (0 or 1) indicating if a resize is active
 	hasher           Hasher[K]      // Hash function optimized for key type K
 	maxLoadFactor    float64        // Max load factor threshold before triggering resize
+	initialCapacity  int            // Power-of-2 initial bin count restored by Clear
 }
 
 type mapOptions struct {
@@ -84,9 +85,10 @@ func New[K comparable, V any](opts ...Option) *Map[K, V] {
 
 	tbl := newTable[K, V](cap)
 	m := &Map[K, V]{
-		table:         unsafe.Pointer(tbl),
-		hasher:        hasher,
-		maxLoadFactor: cfg.loadFactor,
+		table:           unsafe.Pointer(tbl),
+		hasher:          hasher,
+		maxLoadFactor:   cfg.loadFactor,
+		initialCapacity: cap,
 	}
 	return m
 }
@@ -101,11 +103,14 @@ func (m *Map[K, V]) Size() int {
 	return int(m.activeTable().size.sum())
 }
 
-// Clear removes all elements from the map and resets its size counter.
+// Clear removes all elements from the map, resets its size counter, and resets
+// table capacity back to the initial (power-of-2 rounded) bin count so prior
+// memory can be reclaimed by GC. Callers that repeatedly clear and refill to a
+// large size should pass WithCapacity to New to avoid regrowing.
 // Clear coordinates with concurrent operations and resizes through the resize
 // protocol (binInTransfer/binDoneTransfer) and swaps in a fresh empty table
 // and size counter. Like sync.Map.Clear, it does not provide a global
-// point-in-time snapshot across bins while in flight. Current capacity is retained.
+// point-in-time snapshot across bins while in flight.
 func (m *Map[K, V]) Clear() {
 	for !atomic.CompareAndSwapUint32(&m.resizeInProgress, 0, 1) {
 		oldTbl := m.activeTable()
@@ -114,7 +119,7 @@ func (m *Map[K, V]) Clear() {
 	}
 
 	oldTbl := m.activeTable()
-	newTbl := newTable[K, V](len(oldTbl.bins))
+	newTbl := newTable[K, V](m.initialCapacity)
 	atomic.StoreUint32(&oldTbl.clearing, 1)
 	atomic.StorePointer(&m.nextTable, unsafe.Pointer(newTbl))
 	m.migrateTable(oldTbl, newTbl)
