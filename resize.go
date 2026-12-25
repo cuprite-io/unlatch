@@ -231,6 +231,24 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 		inserted := false
 		for i := 0; i < 3; i++ {
 			if getSlotState(hdr, i) == stateEmpty {
+				// If the bin also has overflow links (possible if deletes ever
+				// run on this table), check the chain before inserting into an
+				// empty primary slot so we never create a duplicate entry.
+				if linkIdx := atomic.LoadUint32(&t.bins[bIdx].linkIdx); linkIdx != 0 {
+					for idx := linkIdx; idx != 0; {
+						link := &t.links[idx]
+						states := atomic.LoadUint32(&link.states)
+						for s := 0; s < 3; s++ {
+							if getLinkSlotState(states, s) == stateValid {
+								ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[s]))
+								if ptr != nil && ptr.key == key {
+									return
+								}
+							}
+						}
+						idx = atomic.LoadUint32(&link.nextIdx)
+					}
+				}
 				newHdr := setSlotState(hdr, i, stateTryInsert)
 				newHdr = setTopHash(newHdr, i, sig)
 				if atomic.CompareAndSwapUint64(&t.bins[bIdx].header, hdr, newHdr) {
@@ -285,7 +303,6 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 				for {
 					h := atomic.LoadUint64(&t.bins[bIdx].header)
 					releasedH := setLock(h, false)
-					releasedH = incVersion(releasedH)
 					if atomic.CompareAndSwapUint64(&t.bins[bIdx].header, h, releasedH) {
 						break
 					}

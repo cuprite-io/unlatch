@@ -1,6 +1,7 @@
 package unlatch
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -316,6 +317,81 @@ func TestHelpResizeIgnoresStaleTable(t *testing.T) {
 	atomic.StorePointer(&m.nextTable, nil)
 	atomic.StoreUint32(&m.resizeInProgress, 0)
 	if got := assertMapQuiescent(t, m); got != 1 {
+		t.Errorf("valid entries = %d, want 1", got)
+	}
+}
+
+// TestInsertMigratedDuplicateInLinkWithEmptyPrimary verifies that
+// insertMigrated does not insert a duplicate into an empty primary slot when
+// the key already resides in an overflow link bucket.
+func TestInsertMigratedDuplicateInLinkWithEmptyPrimary(t *testing.T) {
+	const fixedHash = uint64(0xab) << 56
+	const sig = uint8(fixedHash >> 56)
+
+	m := New[string, int](
+		WithCapacity(8),
+		WithHasher(func(string) uint64 { return fixedHash }),
+	)
+	m.Put("k0", 0)
+	m.Put("k1", 1)
+	m.Put("k2", 2)
+	m.Put("k3", 3) // overflows into link bucket
+	m.Delete("k0") // frees a primary slot while k3 stays in the link bucket
+
+	m.activeTable().insertMigrated("k3", 99, fixedHash, sig)
+
+	if got := assertMapQuiescent(t, m); got != 3 {
+		t.Errorf("valid entries = %d, want 3 (no duplicate for overflow key)", got)
+	}
+	if v, ok := m.Get("k3"); !ok || v != 3 {
+		t.Errorf("Get(k3) = (%d, %v), want (3, true)", v, ok)
+	}
+}
+
+// TestInsertMigratedConcurrentSameKey verifies idempotency and reader safety
+// when multiple goroutines migrate the same key concurrently while readers
+// redirect into the destination table.
+func TestInsertMigratedConcurrentSameKey(t *testing.T) {
+	tbl := newTable[string, int](64)
+	hash := DefaultHasher[string]()("hot")
+	sig := uint8(hash >> 56)
+
+	const (
+		writers = 8
+		readers = 4
+		iters   = 5000
+	)
+
+	var (
+		badGets atomic.Int64
+		wg      sync.WaitGroup
+	)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				tbl.insertMigrated("hot", id, hash, sig)
+			}
+		}(w)
+	}
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if v, ok := tbl.get("hot", hash, sig); ok && (v < 0 || v >= writers) {
+					badGets.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values from Table.get", n)
+	}
+	if got := assertTableQuiescent(t, tbl); got != 1 {
 		t.Errorf("valid entries = %d, want 1", got)
 	}
 }
