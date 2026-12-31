@@ -148,8 +148,9 @@ func (m *Map[K, V]) migrateBin(oldTbl, newTbl *Table[K, V], i int) {
 				}
 
 				// 2. Copy valid elements from overflow link chain
-				linkIdx := atomic.LoadUint32(&oldTbl.bins[i].linkIdx)
-				for linkIdx != 0 {
+				currLink := atomic.LoadUint64(&oldTbl.bins[i].link)
+				for currLink != 0 {
+					linkIdx, _ := unpackLink(currLink)
 					link := &oldTbl.links[linkIdx]
 					states := atomic.LoadUint32(&link.states)
 					for s := 0; s < 3; s++ {
@@ -164,7 +165,7 @@ func (m *Map[K, V]) migrateBin(oldTbl, newTbl *Table[K, V], i int) {
 							}
 						}
 					}
-					linkIdx = atomic.LoadUint32(&link.nextIdx)
+					currLink = atomic.LoadUint64(&link.next)
 				}
 			}
 
@@ -235,9 +236,15 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 				// If the bin also has overflow links (possible if deletes ever
 				// run on this table), check the chain before inserting into an
 				// empty primary slot so we never create a duplicate entry.
-				if linkIdx := atomic.LoadUint32(&t.bins[bIdx].linkIdx); linkIdx != 0 {
-					for idx := linkIdx; idx != 0; {
+				linkStale := false
+				if currLink := atomic.LoadUint64(&t.bins[bIdx].link); currLink != 0 {
+					for currLink != 0 {
+						idx, gen := unpackLink(currLink)
 						link := &t.links[idx]
+						if atomic.LoadUint32(&link.gen) != gen {
+							linkStale = true
+							break
+						}
 						states := atomic.LoadUint32(&link.states)
 						for s := 0; s < 3; s++ {
 							if getLinkSlotState(states, s) == stateValid {
@@ -247,8 +254,17 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 								}
 							}
 						}
-						idx = atomic.LoadUint32(&link.nextIdx)
+						nextLink := atomic.LoadUint64(&link.next)
+						if atomic.LoadUint32(&link.gen) != gen {
+							linkStale = true
+							break
+						}
+						currLink = nextLink
 					}
+				}
+				if linkStale {
+					inserted = true
+					break
 				}
 				newHdr := setSlotState(hdr, i, stateTryInsert)
 				newHdr = setTopHash(newHdr, i, sig)
@@ -281,12 +297,13 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 
 		// Try links
 		if atomic.CompareAndSwapUint64(&t.bins[bIdx].header, hdr, setLock(hdr, true)) {
-			linkIdx := atomic.LoadUint32(&t.bins[bIdx].linkIdx)
+			headLink := atomic.LoadUint64(&t.bins[bIdx].link)
 
 			// Idempotency check for overflow entries, performed
 			// under the bin lock before inserting anywhere.
 			exists := false
-			for idx := linkIdx; idx != 0 && !exists; {
+			for currLink := headLink; currLink != 0 && !exists; {
+				idx, _ := unpackLink(currLink)
 				link := &t.links[idx]
 				states := atomic.LoadUint32(&link.states)
 				for i := 0; i < 3; i++ {
@@ -298,7 +315,7 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 						}
 					}
 				}
-				idx = atomic.LoadUint32(&link.nextIdx)
+				currLink = atomic.LoadUint64(&link.next)
 			}
 			if exists {
 				for {
@@ -312,8 +329,9 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 			}
 
 			lastIdx := uint32(0)
-			currIdx := linkIdx
-			for currIdx != 0 {
+			currLink := headLink
+			for currLink != 0 {
+				currIdx, _ := unpackLink(currLink)
 				link := &t.links[currIdx]
 				states := atomic.LoadUint32(&link.states)
 				for i := 0; i < 3; i++ {
@@ -339,7 +357,7 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 					}
 				}
 				lastIdx = currIdx
-				currIdx = atomic.LoadUint32(&link.nextIdx)
+				currLink = atomic.LoadUint64(&link.next)
 			}
 
 			// Allocate new link.
@@ -348,7 +366,7 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 			// link buckets than the old bin held, so newLinkIdx == 0 is only
 			// reachable if a custom hasher violates determinism (merging bins)
 			// or if future shrinking reduces len(links).
-			newLinkIdx := t.allocLink()
+			newLinkIdx, newLinkGen := t.allocLink()
 			if newLinkIdx == 0 {
 				for {
 					h := atomic.LoadUint64(&t.bins[bIdx].header)
@@ -363,13 +381,14 @@ func (t *Table[K, V]) insertMigrated(key K, value V, hash uint64, sig uint8) {
 
 			newLink := &t.links[newLinkIdx]
 			newEnt := &entry[K, V]{key: key, value: value}
-			newLink.entries[0] = unsafe.Pointer(newEnt)
-			newLink.states = setLinkSlotState(0, 0, stateValid)
+			atomic.StorePointer(&newLink.entries[0], unsafe.Pointer(newEnt))
+			atomic.StoreUint32(&newLink.states, setLinkSlotState(0, 0, stateValid))
 
+			packed := packLink(newLinkIdx, newLinkGen)
 			if lastIdx == 0 {
-				atomic.StoreUint32(&t.bins[bIdx].linkIdx, newLinkIdx)
+				atomic.StoreUint64(&t.bins[bIdx].link, packed)
 			} else {
-				atomic.StoreUint32(&t.links[lastIdx].nextIdx, newLinkIdx)
+				atomic.StoreUint64(&t.links[lastIdx].next, packed)
 			}
 
 			for {

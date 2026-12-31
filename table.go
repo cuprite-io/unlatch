@@ -28,8 +28,7 @@ type entry[K comparable, V any] struct {
 // Laid out to align with CPU cache lines (64 bytes).
 type bin[K comparable, V any] struct {
 	header  uint64            // [version:31 | signature:24 | lock:1 | status:2 | slotStates:6]
-	linkIdx uint32            // Index of first overflow linkBucket in the links pool (0 means none)
-	_       uint32            // Padding
+	link    uint64            // [gen:32 | idx:32] first overflow linkBucket (idx 0 means none)
 	entries [3]unsafe.Pointer // Pointers to *entry[K, V]
 	_       [24]byte          // Padding to make bin exactly 64 bytes
 }
@@ -38,17 +37,19 @@ type bin[K comparable, V any] struct {
 // It has the same capacity as a bin but operates headerless to minimize overhead.
 type linkBucket[K comparable, V any] struct {
 	entries [3]unsafe.Pointer // Pointers to *entry[K, V]
-	nextIdx uint32            // Index of next overflow bucket in the pool (0 if none)
+	next    uint64            // [gen:32 | idx:32] next overflow bucket in the pool (idx 0 if none)
 	states  uint32            // Low 6 bits: 2 bits per slot (Empty/TryInsert/Valid/Updating)
-	_       [32]byte          // Padding to make linkBucket exactly 64 bytes
+	gen     uint32            // Monotonic generation bumped on recycle to guard lock-free readers
+	_       [24]byte          // Padding to make linkBucket exactly 64 bytes
 }
 
 // Table contains the flat arrays of primary bins and overflow link buckets.
 type Table[K comparable, V any] struct {
 	bins         []bin[K, V]
 	links        []linkBucket[K, V]
-	linkNext     uint32 // Atomic index counter for allocating link buckets from links pool
-	capacityMask uint64 // (Capacity - 1) for fast bitwise modulo indexing
+	linkNext     uint32         // Atomic bump index for never-allocated link buckets
+	freeHead     uint64         // [tag:32 | idx:32] ABA-free Treiber stack of recycled link buckets
+	capacityMask uint64         // (Capacity - 1) for fast bitwise modulo indexing
 	resizeIdx    int64          // Atomic stride counter for resizing progress
 	resizeCount  int64          // Atomic bin migration counter for finalizing resize
 	size         *stripeCounter // Striped size counter shared across resizes, replaced on Clear
@@ -78,14 +79,58 @@ func newTableWithSize[K comparable, V any](capacity int, size *stripeCounter) *T
 	}
 }
 
-// allocLink allocates a link bucket from the Table's pool using lock-free index increment.
-// Returns the index of the allocated bucket, or 0 if the pool is exhausted.
-func (t *Table[K, V]) allocLink() uint32 {
+// allocLink allocates a link bucket, popping from the recycled free list first
+// and falling back to the monotonic bump counter. Returns (idx, gen), or (0, 0)
+// if the pool is exhausted.
+func (t *Table[K, V]) allocLink() (uint32, uint32) {
+	for {
+		head := atomic.LoadUint64(&t.freeHead)
+		idx, tag := unpackLink(head)
+		if idx == 0 {
+			break
+		}
+		b := &t.links[idx]
+		nextIdx, _ := unpackLink(atomic.LoadUint64(&b.next))
+		if atomic.CompareAndSwapUint64(&t.freeHead, head, packLink(nextIdx, tag+1)) {
+			atomic.StoreUint64(&b.next, 0)
+			return idx, atomic.LoadUint32(&b.gen)
+		}
+	}
+	if atomic.LoadUint32(&t.linkNext) >= uint32(len(t.links)) {
+		return 0, 0 // Pool exhausted (prevent uint32 wraparound)
+	}
 	idx := atomic.AddUint32(&t.linkNext, 1)
 	if idx >= uint32(len(t.links)) {
-		return 0 // Pool exhausted
+		return 0, 0 // Pool exhausted
 	}
-	return idx
+	return idx, 0
+}
+
+// freeLink returns a detached, empty link bucket to the free list after
+// bumping its generation so concurrent lock-free readers holding the old
+// generation abort instead of following recycled pointers.
+func (t *Table[K, V]) freeLink(idx uint32) {
+	b := &t.links[idx]
+	// Bump gen before clearing/relinking so any reader holding the prior gen
+	// detects recycling before following b.next.
+	atomic.AddUint32(&b.gen, 1)
+	atomic.StoreUint32(&b.states, 0)
+	for {
+		head := atomic.LoadUint64(&t.freeHead)
+		headIdx, headTag := unpackLink(head)
+		atomic.StoreUint64(&b.next, packLink(headIdx, 0))
+		if atomic.CompareAndSwapUint64(&t.freeHead, head, packLink(idx, headTag+1)) {
+			return
+		}
+	}
+}
+
+func packLink(idx, gen uint32) uint64 {
+	return (uint64(gen) << 32) | uint64(idx)
+}
+
+func unpackLink(link uint64) (idx, gen uint32) {
+	return uint32(link), uint32(link >> 32)
 }
 
 // Header Bitwise Helper Functions

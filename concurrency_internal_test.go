@@ -13,8 +13,8 @@ import (
 // assertTableQuiescent is a quiescent-only helper that checks raw table
 // invariants across primary bins and overflow link buckets: no bin left
 // locked or migrating, no slot left in TryInsert/Updating, no Valid slot
-// with a nil entry pointer (zombie slot), no out-of-bounds or cyclic link
-// indices, and no duplicate keys. It returns the count of Valid entries.
+// with a nil entry pointer (zombie slot), no out-of-bounds, mismatched-gen,
+// or cyclic link indices, and no duplicate keys. It returns the count of Valid entries.
 //
 // Passing `go test -race` does not catch logical races in these invariants.
 func assertTableQuiescent[K comparable, V any](t *testing.T, tbl *Table[K, V]) int {
@@ -49,8 +49,9 @@ func assertTableQuiescent[K comparable, V any](t *testing.T, tbl *Table[K, V]) i
 			}
 		}
 
-		linkIdx := atomic.LoadUint32(&tbl.bins[i].linkIdx)
-		for linkIdx != 0 {
+		currLink := atomic.LoadUint64(&tbl.bins[i].link)
+		for currLink != 0 {
+			linkIdx, expectedGen := unpackLink(currLink)
 			if linkIdx >= uint32(len(tbl.links)) {
 				t.Errorf("bin[%d] linkIdx=%d out of bounds (len=%d)", i, linkIdx, len(tbl.links))
 				break
@@ -62,6 +63,9 @@ func assertTableQuiescent[K comparable, V any](t *testing.T, tbl *Table[K, V]) i
 			visitedLinks[linkIdx] = true
 
 			link := &tbl.links[linkIdx]
+			if gotGen := atomic.LoadUint32(&link.gen); gotGen != expectedGen {
+				t.Errorf("bin[%d] link[%d] gen=%d, edge expects gen=%d", i, linkIdx, gotGen, expectedGen)
+			}
 			states := atomic.LoadUint32(&link.states)
 			for s := 0; s < 3; s++ {
 				st := getLinkSlotState(states, s)
@@ -79,7 +83,7 @@ func assertTableQuiescent[K comparable, V any](t *testing.T, tbl *Table[K, V]) i
 					t.Errorf("bin[%d] link[%d] slot %d left in transient state=%d while quiescent", i, linkIdx, s, st)
 				}
 			}
-			linkIdx = atomic.LoadUint32(&link.nextIdx)
+			currLink = atomic.LoadUint64(&link.next)
 		}
 	}
 
@@ -953,4 +957,135 @@ func TestGetYieldsOnLockedBinSingleP(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLinkBucketRecycleAcrossBins verifies that emptied overflow link buckets
+// are unlinked and recycled via the free list across distinct bins, reaching
+// steady-state linkNext without triggering spurious resizes.
+func TestLinkBucketRecycleAcrossBins(t *testing.T) {
+	// Route each key "bin-B-K" directly to bin B with a deterministic hash.
+	hasher := func(k string) uint64 {
+		var b, i int
+		fmt.Sscanf(k, "bin-%d-%d", &b, &i)
+		return (uint64(i) << 56) | uint64(b)
+	}
+	m := New[string, int](
+		WithCapacity(32), // 15 usable link buckets
+		WithLoadFactor(0.99),
+		WithHasher(hasher),
+	)
+	initialTbl := m.activeTable()
+
+	// Churn 4-key bursts (3 primary + 1 overflow bucket) across 30 bins x 3 rounds.
+	// Without recycling, this would exhaust the 15-bucket pool and force a resize.
+	for round := 0; round < 3; round++ {
+		for bin := 0; bin < 30; bin++ {
+			for i := 0; i < 4; i++ {
+				m.Put(fmt.Sprintf("bin-%d-%d", bin, i), round*100+i)
+			}
+			for i := 0; i < 4; i++ {
+				k := fmt.Sprintf("bin-%d-%d", bin, i)
+				if v, ok := m.Delete(k); !ok || v != round*100+i {
+					t.Fatalf("round %d bin %d Delete(%q) = (%d, %v), want (%d, true)", round, bin, k, v, ok, round*100+i)
+				}
+			}
+		}
+	}
+
+	if m.activeTable() != initialTbl {
+		t.Fatalf("table resized unexpectedly during cross-bin link churn (bins=%d)", len(m.activeTable().bins))
+	}
+	if got := atomic.LoadUint32(&initialTbl.linkNext); got != 1 {
+		t.Errorf("linkNext = %d, want 1 (single recycled bucket reused across all bins)", got)
+	}
+	if got := assertMapQuiescent(t, m); got != 0 {
+		t.Errorf("valid entries = %d, want 0", got)
+	}
+}
+
+// TestLinkBucketConcurrentChurn exercises concurrent Put, Delete, Get, and
+// Range across overflowing colliding bins to verify generation-guarded link
+// traversal and recycling under -race.
+func TestLinkBucketConcurrentChurn(t *testing.T) {
+	hasher := func(k string) uint64 {
+		var b, i int
+		fmt.Sscanf(k, "bin-%d-%d", &b, &i)
+		return (uint64(i) << 56) | uint64(b)
+	}
+	m := New[string, int](
+		WithCapacity(32),
+		WithLoadFactor(0.99),
+		WithHasher(hasher),
+	)
+
+	const (
+		bins     = 8
+		keysPerB = 9 // 3 primary + 2 overflow buckets per bin
+		workers  = 6
+		readers  = 2
+		iters    = 200
+	)
+
+	var (
+		badGets atomic.Int64
+		wg      sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for r := 0; r < iters; r++ {
+				b := (id + r) % bins
+				for i := 0; i < keysPerB; i++ {
+					k := fmt.Sprintf("bin-%d-%d", b, i)
+					m.Put(k, b*100+i)
+				}
+				for i := keysPerB - 1; i >= 0; i-- {
+					k := fmt.Sprintf("bin-%d-%d", b, i)
+					m.Delete(k)
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for it := 0; it < iters*4; it++ {
+				b := (id + it) % bins
+				for i := 0; i < keysPerB; i++ {
+					k := fmt.Sprintf("bin-%d-%d", b, i)
+					if v, ok := m.Get(k); ok && v != b*100+i {
+						badGets.Add(1)
+					}
+				}
+				if it%20 == 0 {
+					m.Range(func(k string, v int) bool {
+						var rb, ri int
+						fmt.Sscanf(k, "bin-%d-%d", &rb, &ri)
+						if v != rb*100+ri {
+							badGets.Add(1)
+						}
+						return true
+					})
+				}
+			}
+		}(r)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("TestLinkBucketConcurrentChurn timed out")
+	}
+
+	if n := badGets.Load(); n != 0 {
+		t.Errorf("observed %d invalid values during concurrent link churn", n)
+	}
+	assertMapQuiescent(t, m)
 }

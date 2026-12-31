@@ -116,10 +116,16 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 
 		// 2. Search overflow link buckets (unrolled checks)
 		foundInLink := false
+		linkStale := false
 		var linkVal V
-		linkIdx := atomic.LoadUint32(&tbl.bins[bIdx].linkIdx)
-		for linkIdx != 0 {
-			link := &tbl.links[linkIdx]
+		currLink := atomic.LoadUint64(&tbl.bins[bIdx].link)
+		for currLink != 0 {
+			currIdx, currGen := unpackLink(currLink)
+			link := &tbl.links[currIdx]
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
 			lStates := atomic.LoadUint32(&link.states)
 			stL0 := lStates & 3
 			stL1 := (lStates >> 2) & 3
@@ -149,7 +155,15 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 					break
 				}
 			}
-			linkIdx = atomic.LoadUint32(&link.nextIdx)
+			nextLink := atomic.LoadUint64(&link.next)
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
+			currLink = nextLink
+		}
+		if linkStale {
+			continue
 		}
 
 		if foundInLink {
@@ -256,10 +270,16 @@ func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
 		}
 
 		foundInLink := false
+		linkStale := false
 		var linkVal V
-		linkIdx := atomic.LoadUint32(&t.bins[bIdx].linkIdx)
-		for linkIdx != 0 {
-			link := &t.links[linkIdx]
+		currLink := atomic.LoadUint64(&t.bins[bIdx].link)
+		for currLink != 0 {
+			currIdx, currGen := unpackLink(currLink)
+			link := &t.links[currIdx]
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
 			lStates := atomic.LoadUint32(&link.states)
 			stL0 := lStates & 3
 			stL1 := (lStates >> 2) & 3
@@ -289,7 +309,15 @@ func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
 					break
 				}
 			}
-			linkIdx = atomic.LoadUint32(&link.nextIdx)
+			nextLink := atomic.LoadUint64(&link.next)
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
+			currLink = nextLink
+		}
+		if linkStale {
+			continue
 		}
 
 		if foundInLink {
@@ -440,10 +468,15 @@ func (m *Map[K, V]) Put(key K, value V) {
 		}
 
 		// B. Check links for update
-		linkIdx := atomic.LoadUint32(&tbl.bins[bIdx].linkIdx)
-		currIdx := linkIdx
-		for currIdx != 0 {
+		currLink := atomic.LoadUint64(&tbl.bins[bIdx].link)
+		linkStale := false
+		for currLink != 0 {
+			currIdx, currGen := unpackLink(currLink)
 			link := &tbl.links[currIdx]
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
 			lStates := atomic.LoadUint32(&link.states)
 			stL0 := lStates & 3
 			stL1 := (lStates >> 2) & 3
@@ -530,9 +563,14 @@ func (m *Map[K, V]) Put(key K, value V) {
 					break
 				}
 			}
-			currIdx = atomic.LoadUint32(&link.nextIdx)
+			nextLink := atomic.LoadUint64(&link.next)
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
+			currLink = nextLink
 		}
-		if found {
+		if found || linkStale {
 			continue // Retry
 		}
 
@@ -621,8 +659,9 @@ func (m *Map[K, V]) Put(key K, value V) {
 		// B. Try inserting into existing overflow link buckets
 		if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, setLock(hdr, true)) {
 			lastIdx := uint32(0)
-			currIdx = linkIdx
-			for currIdx != 0 {
+			currLink = atomic.LoadUint64(&tbl.bins[bIdx].link)
+			for currLink != 0 {
+				currIdx, _ := unpackLink(currLink)
 				link := &tbl.links[currIdx]
 				lStates := atomic.LoadUint32(&link.states)
 				stL0 := lStates & 3
@@ -693,11 +732,11 @@ func (m *Map[K, V]) Put(key K, value V) {
 					return
 				}
 				lastIdx = currIdx
-				currIdx = atomic.LoadUint32(&link.nextIdx)
+				currLink = atomic.LoadUint64(&link.next)
 			}
 
 			// C. Chain new link bucket
-			newLinkIdx := tbl.allocLink()
+			newLinkIdx, newLinkGen := tbl.allocLink()
 			if newLinkIdx == 0 {
 				// Pool exhausted, release lock and trigger resize
 				for {
@@ -713,13 +752,16 @@ func (m *Map[K, V]) Put(key K, value V) {
 
 			newLink := &tbl.links[newLinkIdx]
 			newEnt := &entry[K, V]{key: key, value: value}
-			newLink.entries[0] = unsafe.Pointer(newEnt)
-			newLink.states = setLinkSlotState(0, 0, stateValid)
+			// Atomic stores so a preempted reader holding a prior generation
+			// never triggers the race detector before checking link.gen.
+			atomic.StorePointer(&newLink.entries[0], unsafe.Pointer(newEnt))
+			atomic.StoreUint32(&newLink.states, setLinkSlotState(0, 0, stateValid))
 
+			packed := packLink(newLinkIdx, newLinkGen)
 			if lastIdx == 0 {
-				atomic.StoreUint32(&tbl.bins[bIdx].linkIdx, newLinkIdx)
+				atomic.StoreUint64(&tbl.bins[bIdx].link, packed)
 			} else {
-				atomic.StoreUint32(&tbl.links[lastIdx].nextIdx, newLinkIdx)
+				atomic.StoreUint64(&tbl.links[lastIdx].next, packed)
 			}
 
 			for {
@@ -875,12 +917,18 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 		}
 
 		// 2. Search overflow link slots
-		linkIdx := atomic.LoadUint32(&tbl.bins[bIdx].linkIdx)
-		currIdx := linkIdx
+		currLink := atomic.LoadUint64(&tbl.bins[bIdx].link)
+		prevIdx := uint32(0)
 		found := false
+		linkStale := false
 		var deletedVal V
-		for currIdx != 0 {
+		for currLink != 0 {
+			currIdx, currGen := unpackLink(currLink)
 			link := &tbl.links[currIdx]
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
 			lStates := atomic.LoadUint32(&link.states)
 			stL0 := lStates & 3
 			stL1 := (lStates >> 2) & 3
@@ -894,8 +942,18 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 					if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, setLock(hdr, true)) {
 						newStates := setLinkSlotState(lStates, 0, stateEmpty)
 						atomic.StoreUint32(&link.states, newStates)
-
 						atomic.StorePointer(&link.entries[0], nil)
+
+						unlinked := false
+						if newStates == 0 {
+							nextLink := atomic.LoadUint64(&link.next)
+							if prevIdx == 0 {
+								atomic.StoreUint64(&tbl.bins[bIdx].link, nextLink)
+							} else {
+								atomic.StoreUint64(&tbl.links[prevIdx].next, nextLink)
+							}
+							unlinked = true
+						}
 
 						for {
 							h := atomic.LoadUint64(&tbl.bins[bIdx].header)
@@ -904,6 +962,9 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 							if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, h, releasedH) {
 								break
 							}
+						}
+						if unlinked {
+							tbl.freeLink(currIdx)
 						}
 						tbl.size.add(hash, -1)
 						return deletedVal, true
@@ -920,8 +981,18 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 					if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, setLock(hdr, true)) {
 						newStates := setLinkSlotState(lStates, 1, stateEmpty)
 						atomic.StoreUint32(&link.states, newStates)
-
 						atomic.StorePointer(&link.entries[1], nil)
+
+						unlinked := false
+						if newStates == 0 {
+							nextLink := atomic.LoadUint64(&link.next)
+							if prevIdx == 0 {
+								atomic.StoreUint64(&tbl.bins[bIdx].link, nextLink)
+							} else {
+								atomic.StoreUint64(&tbl.links[prevIdx].next, nextLink)
+							}
+							unlinked = true
+						}
 
 						for {
 							h := atomic.LoadUint64(&tbl.bins[bIdx].header)
@@ -930,6 +1001,9 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 							if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, h, releasedH) {
 								break
 							}
+						}
+						if unlinked {
+							tbl.freeLink(currIdx)
 						}
 						tbl.size.add(hash, -1)
 						return deletedVal, true
@@ -946,8 +1020,18 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 					if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, hdr, setLock(hdr, true)) {
 						newStates := setLinkSlotState(lStates, 2, stateEmpty)
 						atomic.StoreUint32(&link.states, newStates)
-
 						atomic.StorePointer(&link.entries[2], nil)
+
+						unlinked := false
+						if newStates == 0 {
+							nextLink := atomic.LoadUint64(&link.next)
+							if prevIdx == 0 {
+								atomic.StoreUint64(&tbl.bins[bIdx].link, nextLink)
+							} else {
+								atomic.StoreUint64(&tbl.links[prevIdx].next, nextLink)
+							}
+							unlinked = true
+						}
 
 						for {
 							h := atomic.LoadUint64(&tbl.bins[bIdx].header)
@@ -957,6 +1041,9 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 								break
 							}
 						}
+						if unlinked {
+							tbl.freeLink(currIdx)
+						}
 						tbl.size.add(hash, -1)
 						return deletedVal, true
 					}
@@ -964,10 +1051,16 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 					break
 				}
 			}
-			currIdx = atomic.LoadUint32(&link.nextIdx)
+			nextLink := atomic.LoadUint64(&link.next)
+			if atomic.LoadUint32(&link.gen) != currGen {
+				linkStale = true
+				break
+			}
+			prevIdx = currIdx
+			currLink = nextLink
 		}
 
-		if found {
+		if found || linkStale {
 			continue // Retry lock/CAS
 		}
 
@@ -1025,45 +1118,35 @@ func (m *Map[K, V]) Range(f func(key K, value V) bool) {
 			}
 		}
 
-		linkIdx := atomic.LoadUint32(&b.linkIdx)
-		for linkIdx != 0 {
-			link := &tbl.links[linkIdx]
+		currLink := atomic.LoadUint64(&b.link)
+		for currLink != 0 {
+			currIdx, currGen := unpackLink(currLink)
+			link := &tbl.links[currIdx]
+			if atomic.LoadUint32(&link.gen) != currGen {
+				break
+			}
 			lStates := atomic.LoadUint32(&link.states)
-			stL0 := lStates & 3
-			stL1 := (lStates >> 2) & 3
-			stL2 := (lStates >> 4) & 3
-
-			if stL0 == stateValid {
-				ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[0]))
-				if ptr != nil {
-					k := ptr.key
-					v := ptr.value
-					if !f(k, v) {
-						return
+			var buf [3]entry[K, V]
+			n := 0
+			for s := 0; s < 3; s++ {
+				if getLinkSlotState(lStates, s) == stateValid {
+					ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[s]))
+					if ptr != nil {
+						buf[n] = *ptr
+						n++
 					}
 				}
 			}
-			if stL1 == stateValid {
-				ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[1]))
-				if ptr != nil {
-					k := ptr.key
-					v := ptr.value
-					if !f(k, v) {
-						return
-					}
+			nextLink := atomic.LoadUint64(&link.next)
+			if atomic.LoadUint32(&link.gen) != currGen {
+				break
+			}
+			for j := 0; j < n; j++ {
+				if !f(buf[j].key, buf[j].value) {
+					return
 				}
 			}
-			if stL2 == stateValid {
-				ptr := (*entry[K, V])(atomic.LoadPointer(&link.entries[2]))
-				if ptr != nil {
-					k := ptr.key
-					v := ptr.value
-					if !f(k, v) {
-						return
-					}
-				}
-			}
-			linkIdx = atomic.LoadUint32(&link.nextIdx)
+			currLink = nextLink
 		}
 	}
 }
