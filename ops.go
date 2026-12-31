@@ -983,6 +983,13 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 //   - Concurrent mutations in the captured table may cause keys to be missed,
 //     seen updated, or visited more than once (for example, if deleted and
 //     reinserted into a later slot or overflow link of the same bin).
+//   - Each bin header (and each overflow link's states word) is read once
+//     without version validation or retry. A slot deleted or
+//     deleted-and-reinserted between the state load and the entry pointer load
+//     is safely skipped (when nil) or yields the replacement entry; this is
+//     memory-safe because published entries are immutable, though logically it
+//     may mix pre- and post-mutation states even within a single bin (and a
+//     key moved into that slot can be visited more than once).
 //   - Published entries are immutable, so yielded key/value pairs are never torn.
 //   - Range holds no locks, slot claims, or resize flags while invoking f:
 //     f may reentrantly call Get, Put, Delete, Size, Clear, or Range on the
