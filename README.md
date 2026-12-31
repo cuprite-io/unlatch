@@ -105,9 +105,9 @@ While `unlatch` is optimized for high concurrency and low latency, its architect
    - **Trade-off**: Map size tracking utilizes a striped atomic counter array to prevent CPU core cache coherency bottlenecks on hot write paths.
    - **Impact**: `Size()` provides an approximate, weakly consistent count rather than a strictly synchronized, point-in-time snapshot.
 
-4. **Link Pool Exhaustion & Cooperative Resizing**:
-   - **Trade-off**: Overflow chaining utilizes a preallocated pool of link buckets to avoid unbounded heap fragmentation during hash collisions.
-   - **Impact**: Under pathological key collision patterns (e.g. hash collision attacks) or severely under-provisioned initial capacities, link pool exhaustion will trigger a cooperative table resize to redistribute keys even before reaching the target load factor threshold.
+4. **Link Pool Exhaustion, Chain Bounds & Cooperative Resizing**:
+   - **Trade-off**: Overflow chaining uses a preallocated pool of `max(capacity/8, 16) - 1` usable link buckets (3 entries each; index 0 means none). Emptied buckets are unlinked and recycled through an ABA-free free list so cross-bin churn reaches steady state instead of leaking pool capacity.
+   - **Impact**: Any single bin's chain is bounded only by the current table's link pool; exhaustion triggers a cooperative table doubling even before reaching the target load factor. For a poor or adversarial (constant/colliding) hash, doubling does **not** split colliding keys — chain length grows linearly with the colliding keys (`O(k)` scans) and the primary table grows to roughly 8× the colliding key count in mostly-empty bins. Use a seeded custom hasher via `WithHasher` for untrusted key spaces.
 
 5. **Cooperative Resize Overhead on Writers**:
    - **Trade-off**: Resizing is decentralized and cooperative (no global mutex), chunked into 64-bin strides.
