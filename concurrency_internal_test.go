@@ -2,6 +2,7 @@ package unlatch
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -869,5 +870,87 @@ func TestRangeCallbackPanicDoesNotWedgeMap(t *testing.T) {
 	}
 	if got := assertMapQuiescent(t, m); got != 2 {
 		t.Errorf("valid entries = %d, want 2", got)
+	}
+}
+
+// TestGetYieldsOnLockedBinSingleP verifies that Map.Get and Table.get yield
+// promptly via runtime.Gosched() under sustained bin-lock contention instead
+// of spinning until Go's ~10 ms async preemption rescues the lock holder.
+func TestGetYieldsOnLockedBinSingleP(t *testing.T) {
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	const rounds = 5
+	for _, tc := range []struct {
+		name  string
+		fetch func(*Map[string, int], *Table[string, int], string, uint64, uint8) (int, bool)
+	}{
+		{
+			name: "Map.Get",
+			fetch: func(m *Map[string, int], _ *Table[string, int], k string, _ uint64, _ uint8) (int, bool) {
+				return m.Get(k)
+			},
+		},
+		{
+			name: "Table.get",
+			fetch: func(_ *Map[string, int], tbl *Table[string, int], k string, h uint64, sig uint8) (int, bool) {
+				return tbl.get(k, h, sig)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New[string, int]()
+			m.Put("key", 42)
+			tbl := m.activeTable()
+			hash := m.hasher("key")
+			sig := uint8(hash >> 56)
+			bIdx := hash & tbl.capacityMask
+
+			type result struct {
+				val int
+				ok  bool
+			}
+			var totalYield time.Duration
+			for r := 0; r < rounds; r++ {
+				h := atomic.LoadUint64(&tbl.bins[bIdx].header)
+				if !atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, h, setLock(h, true)) {
+					t.Fatal("setup: failed to lock bin")
+				}
+
+				done := make(chan result, 1)
+				go func() {
+					v, ok := tc.fetch(m, tbl, "key", hash, sig)
+					done <- result{v, ok}
+				}()
+
+				start := time.Now()
+				runtime.Gosched()
+				totalYield += time.Since(start)
+
+				for {
+					lh := atomic.LoadUint64(&tbl.bins[bIdx].header)
+					if atomic.CompareAndSwapUint64(&tbl.bins[bIdx].header, lh, setLock(lh, false)) {
+						break
+					}
+				}
+
+				select {
+				case res := <-done:
+					if !res.ok || res.val != 42 {
+						t.Fatalf("round %d: got (%d, %v), want (42, true)", r, res.val, res.ok)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("round %d: %s did not return after unlock", r, tc.name)
+				}
+			}
+
+			// Without Gosched, each round stalls for ~10 ms async preemption (~50 ms total).
+			if totalYield > 20*time.Millisecond {
+				t.Errorf("%s held single P for %v across %d locked rounds, want prompt yield", tc.name, totalYield, rounds)
+			}
+			if got := assertMapQuiescent(t, m); got != 1 {
+				t.Errorf("valid entries = %d, want 1", got)
+			}
+		})
 	}
 }

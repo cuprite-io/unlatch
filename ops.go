@@ -37,12 +37,18 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 		}
 
 		if isLocked(hdr) {
-			// Spin-wait briefly for reader instead of yielding immediately
-			for i := 0; i < 10; i++ {
-				if !isLocked(atomic.LoadUint64(&tbl.bins[bIdx].header)) {
-					break
+			// Poll briefly on initial attempts for short multi-core holds, then
+			// yield so a spinning reader does not stall the lock holder until
+			// async preemption (~10 ms) on few-core machines.
+			if attempts < 4 {
+				for i := 0; i < 10; i++ {
+					if !isLocked(atomic.LoadUint64(&tbl.bins[bIdx].header)) {
+						break
+					}
 				}
+				continue
 			}
+			runtime.Gosched()
 			continue
 		}
 
@@ -176,11 +182,15 @@ func (t *Table[K, V]) get(key K, hash uint64, sig uint8) (V, bool) {
 		bIdx := hash & t.capacityMask
 		hdr := atomic.LoadUint64(&t.bins[bIdx].header)
 		if isLocked(hdr) {
-			for i := 0; i < 10; i++ {
-				if !isLocked(atomic.LoadUint64(&t.bins[bIdx].header)) {
-					break
+			if attempts < 4 {
+				for i := 0; i < 10; i++ {
+					if !isLocked(atomic.LoadUint64(&t.bins[bIdx].header)) {
+						break
+					}
 				}
+				continue
 			}
+			runtime.Gosched()
 			continue
 		}
 		ver1 := getVersion(hdr)
